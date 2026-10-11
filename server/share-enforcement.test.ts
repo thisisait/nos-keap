@@ -33,6 +33,8 @@ const USERS = {
   bob: { 'x-authentik-username': 'bob', 'x-authentik-groups': 'nos-users' },
   root: { 'x-authentik-username': 'root', 'x-authentik-groups': 'nos-admins' },
   carol: { 'x-authentik-username': 'carol', 'x-authentik-groups': 'nos-users,nos-managers' },
+  // The Authentik proxy outpost joins groups with '|' (the face splits /[|,]/ too).
+  dave: { 'x-authentik-username': 'dave', 'x-authentik-groups': 'nos-users|nos-managers' },
 } as const;
 
 async function call(
@@ -156,6 +158,7 @@ describe('group grants through the human door', () => {
     const gid = rec(created.data).id as string;
     expect(tables((await call('carol', 'GET', '/api/tables')).data).some((t) => t.id === gid)).toBe(true);
     expect((await call('carol', 'GET', `/api/tables/${gid}/rows`)).status).toBe(200);
+    expect((await call('dave', 'GET', `/api/tables/${gid}/rows`)).status, 'pipe-joined header').toBe(200);
     expect((await call('carol', 'POST', `/api/tables/${gid}/rows`, { values: { note: 'x' } })).status).toBe(403);
     expect((await call('bob', 'GET', `/api/tables/${gid}`)).status, 'not a member').toBe(404);
     await call('alice', 'PATCH', `/api/tables/${gid}`, {
