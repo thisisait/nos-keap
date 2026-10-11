@@ -21,6 +21,7 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'keap-share-'));
 process.env.KEAP_DATA_DIR = TMP;
 process.env.KEAP_TRUSTED_PROXY = '1';
 process.env.KEAP_AGENT_TOKEN_RW = 'rw-test-token';
+process.env.KEAP_AGENT_TOKEN_RO = 'ro-test-token';
 delete process.env.KEAP_PROXY_SHARED_SECRET;
 
 let server: http.Server;
@@ -362,5 +363,64 @@ describe('agent door: phase-1 plumbing, no subtraction', () => {
     expect(row?.__sharing?.owner).toBe('agent:seeder');
     expect(row?.__sharing?.visibility).toBe('private');
     expect(upJson.success).toBe(true); // phase 1: stored, never refused
+  });
+});
+
+describe('agent door: the sharing-only reconcile route', () => {
+  // A create_only table is never re-POSTed by the nOS seeder, so its ACL had
+  // no path to change after the first converge. This route sets sharedWith
+  // and nothing else, and says honestly whether anything changed.
+  const share = (slug: string, body: unknown, token = 'rw-test-token') =>
+    fetch(`${base}/agent/v1/tables/${slug}/sharing`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-keap-agent': 'seeder' },
+      body: JSON.stringify(body),
+    }).then(async (r) => ({ status: r.status, data: rec(rec(await r.json()).data) }));
+  const grant = [{ principal: 'group:nos-managers', access: 'read' }];
+
+  beforeAll(async () => {
+    const mk = await fetch(`${base}/agent/v1/tables`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer rw-test-token' },
+      body: JSON.stringify({ slug: 'seeded-only', title: 'Seeded', columns: COLS.columns, visibility: 'private' }),
+    });
+    expect(mk.status).toBe(200);
+  });
+
+  it('sets the ACL, reports changed, and is idempotent', async () => {
+    const first = await share('seeded-only', { sharedWith: grant });
+    expect(first.status).toBe(200);
+    expect(first.data).toEqual({ changed: true, sharedWith: grant });
+    expect((await share('seeded-only', { sharedWith: grant })).data.changed).toBe(false);
+    // the grant is live for a member on the human door
+    expect((await call('carol', 'GET', '/api/tables/seeded-only')).status).toBe(200);
+    expect((await call('bob', 'GET', '/api/tables/seeded-only')).status).toBe(404);
+  });
+
+  it('order of entries is not a change', async () => {
+    const two = [
+      { principal: 'user:bob', access: 'read' },
+      { principal: 'group:nos-managers', access: 'write' },
+    ];
+    expect((await share('seeded-only', { sharedWith: two })).data.changed).toBe(true);
+    expect((await share('seeded-only', { sharedWith: [...two].reverse() })).data.changed).toBe(false);
+  });
+
+  it('[] clears; the columns are untouched', async () => {
+    expect((await share('seeded-only', { sharedWith: [] })).data.changed).toBe(true);
+    const t = rec(
+      rec(
+        await (await fetch(`${base}/agent/v1/tables/seeded-only`, { headers: { authorization: 'Bearer ro-test-token' } })).json(),
+      ).data,
+    );
+    expect(t.sharedWith).toEqual([]);
+    expect(rec(t.schema).columns).toEqual(COLS.columns);
+  });
+
+  it('refuses RO, an unknown table, a bad principal and a missing body', async () => {
+    expect((await share('seeded-only', { sharedWith: grant }, 'ro-test-token')).status).toBe(403);
+    expect((await share('no-such-table', { sharedWith: grant })).status).toBe(404);
+    expect((await share('seeded-only', { sharedWith: [{ principal: 'group:*', access: 'read' }] })).status).toBe(400);
+    expect((await share('seeded-only', {})).status).toBe(400);
   });
 });
