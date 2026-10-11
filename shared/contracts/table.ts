@@ -505,7 +505,8 @@ export function validateViewMeta(
   // of every distinct value in the table. The kinds below are the ones that
   // hold a bounded vocabulary; `text` is permitted because the roadmap's
   // `track` is one and a `select` was not available when it was authored.
-  const FACETABLE = ['select', 'text', 'boolean', 'user', 'taxonomyRef'];
+  // `rowRef` is bounded by the referenced rows (invoice.book_owner -> party).
+  const FACETABLE = ['select', 'text', 'boolean', 'user', 'taxonomyRef', 'rowRef'];
   (view.facets ?? []).forEach((c, i) => {
     const k = byKey.get(c)?.kind;
     if (k && !FACETABLE.includes(k)) {
