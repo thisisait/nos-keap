@@ -256,6 +256,23 @@ export function updateTableSharing(id: string, sharedWith: TableInfo['sharedWith
     .run(JSON.stringify(sharedWith), id);
 }
 
+/** Set the ACL from the agent door and record which agent did it. */
+export function updateTableSharingBy(id: string, sharedWith: TableInfo['sharedWith'], by: string): void {
+  db.getDb()
+    .prepare(
+      "UPDATE data_tables SET shared_with = ?, sharing_changed_by = ?, sharing_changed_at = strftime('%s','now'), updated_at = strftime('%s','now') WHERE id = ?",
+    )
+    .run(JSON.stringify(sharedWith), by, id);
+}
+
+/** Who last changed this table's ACL through the agent door, and when. */
+export function sharingChangeOf(id: string): { changedBy: string | null; changedAt: number | null } {
+  const r = db.getDb().prepare('SELECT sharing_changed_by AS b, sharing_changed_at AS a FROM data_tables WHERE id = ?').get(id) as
+    | { b: string | null; a: number | null }
+    | undefined;
+  return { changedBy: r?.b ?? null, changedAt: r?.a ?? null };
+}
+
 /** Does ANY row of this table grant one of the principals? A row grant
  *  implies the grantee sees the table's EXISTENCE (settlement #3).
  *  ponytail: LIKE over the sharing JSON — principals are exact quoted slug

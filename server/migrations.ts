@@ -400,6 +400,15 @@ const MIGRATIONS: Migration[] = [
       DROP TABLE todos;
     `,
   },
+  {
+    // Who last changed a table's ACL through the agent door's sharing route
+    // (operator 2026-10-11: the route must say which agent changed sharing).
+    id: '011-sharing-changed-by',
+    sql: `
+      ALTER TABLE data_tables ADD COLUMN sharing_changed_by TEXT;
+      ALTER TABLE data_tables ADD COLUMN sharing_changed_at INTEGER;
+    `,
+  },
 ];
 
 export function runMigrations(db: Database.Database): void {

@@ -32,7 +32,7 @@ import { allNodes } from './taxonomy';
 import { normalizeAndSaveCapture, parseEnvelope } from './intake';
 import { syncAllFs, syncMapping, fsSyncStatus, USER_FILES_DIR } from './fs-sync';
 import { scheduleTopicRecluster, clusterTopics } from './topics';
-import { assertRowProjectionAllowed, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing } from './tables';
+import { assertRowProjectionAllowed, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
 import { extractRowSharing, sharedWithSchema, type Principal } from '../shared/contracts/visibility';
 import {
   createTableRequestSchema,
@@ -975,13 +975,16 @@ export function registerAgentRoutes(app: Express) {
   app.post('/agent/v1/tables/:slug/sharing', agentAuth('rw'), (req, res) => {
     const t = getTable(req.params.slug);
     if (!t) return fail(res, 404, 'unknown table');
+    // Only the tables the seeder owns: a person's table changes sharing on the
+    // human door, as its owner (operator 2026-10-11).
+    if (t.ownerId !== AGENT_TABLE_OWNER) return fail(res, 403, 'not an agent-owned table');
     const sw = sharedWithSchema.safeParse((req.body ?? {}).sharedWith);
     if (!sw.success) return fail(res, 400, sw.error.issues[0]?.message ?? 'invalid sharedWith');
     const canon = (xs: typeof sw.data) =>
       JSON.stringify([...xs].sort((a, b) => a.principal.localeCompare(b.principal)));
     const changed = canon(sw.data) !== canon(t.sharedWith ?? []);
-    if (changed) updateTableSharing(t.id, sw.data);
-    ok(res, { changed, sharedWith: changed ? sw.data : t.sharedWith });
+    if (changed) updateTableSharingBy(t.id, sw.data, `agent:${req.agentName}`);
+    ok(res, { changed, sharedWith: changed ? sw.data : t.sharedWith, ...sharingChangeOf(t.id) });
   });
 
   app.get('/agent/v1/tables/:slug/rows', agentAuth('ro'), async (req, res) => {
@@ -2238,7 +2241,7 @@ const OPENAPI_SPEC = {
     '/agent/v1/tables/{slug}/sharing': {
       post: {
         summary:
-          "Set a table's sharedWith ACL and nothing else (RW). Body: { sharedWith: [{ principal: user:<uid>|agent:<name>|group:<authentik-group>, access: read|write }] } ([] clears). 200 { changed, sharedWith }; changed is order-blind. 404 unknown table, 400 invalid ACL.",
+          "Set a table's sharedWith ACL and nothing else (RW). Body: { sharedWith: [{ principal: user:<uid>|agent:<name>|group:<authentik-group>, access: read|write }] } ([] clears). Agent-owned (seeded) tables only. 200 { changed, sharedWith, changedBy, changedAt }; changed is order-blind; changedBy is the agent that last changed the ACL here. 403 not an agent-owned table, 404 unknown table, 400 invalid ACL.",
         parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
     },
