@@ -407,14 +407,17 @@ describe('agent door: the sharing-only reconcile route', () => {
   });
 
   it('[] clears; the columns are untouched', async () => {
-    expect((await share('seeded-only', { sharedWith: [] })).data.changed).toBe(true);
-    const t = rec(
+    const get = async () =>
       rec(
-        await (await fetch(`${base}/agent/v1/tables/seeded-only`, { headers: { authorization: 'Bearer ro-test-token' } })).json(),
-      ).data,
-    );
-    expect(t.sharedWith).toEqual([]);
-    expect(rec(t.schema).columns).toEqual(COLS.columns);
+        rec(
+          await (await fetch(`${base}/agent/v1/tables/seeded-only`, { headers: { authorization: 'Bearer ro-test-token' } })).json(),
+        ).data,
+      );
+    const before = await get();
+    expect((await share('seeded-only', { sharedWith: [] })).data.changed).toBe(true);
+    const after = await get();
+    expect(after.sharedWith).toEqual([]);
+    expect(after.schema).toEqual(before.schema);
   });
 
   it('refuses RO, an unknown table, a bad principal and a missing body', async () => {

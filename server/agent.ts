@@ -969,6 +969,21 @@ export function registerAgentRoutes(app: Express) {
     }
   });
 
+  // Sharing-only reconcile: sets sharedWith and NOTHING else. The nOS seeder
+  // never re-POSTs a create_only table, so without this its ACL froze at the
+  // first converge. `changed` is order-blind so a re-run can report honestly.
+  app.post('/agent/v1/tables/:slug/sharing', agentAuth('rw'), (req, res) => {
+    const t = getTable(req.params.slug);
+    if (!t) return fail(res, 404, 'unknown table');
+    const sw = sharedWithSchema.safeParse((req.body ?? {}).sharedWith);
+    if (!sw.success) return fail(res, 400, sw.error.issues[0]?.message ?? 'invalid sharedWith');
+    const canon = (xs: typeof sw.data) =>
+      JSON.stringify([...xs].sort((a, b) => a.principal.localeCompare(b.principal)));
+    const changed = canon(sw.data) !== canon(t.sharedWith ?? []);
+    if (changed) updateTableSharing(t.id, sw.data);
+    ok(res, { changed, sharedWith: changed ? sw.data : t.sharedWith });
+  });
+
   app.get('/agent/v1/tables/:slug/rows', agentAuth('ro'), async (req, res) => {
     const t = getTable(req.params.slug);
     if (!t) return fail(res, 404, 'unknown table');
@@ -2217,7 +2232,14 @@ const OPENAPI_SPEC = {
       get: { summary: 'List data tables (id, slug, title, driver, schema, row_count)' },
       post: {
         summary:
-          'Create a table, or RECONCILE an existing one by slug (idempotent seed; 409 on a destructive schema change — dropped column / kind change)',
+          'Create a table, or RECONCILE an existing one by slug (idempotent seed; 409 on a destructive schema change — dropped column / kind change). sharedWith principals: user:<uid> | agent:<name> | group:<authentik-group>',
+      },
+    },
+    '/agent/v1/tables/{slug}/sharing': {
+      post: {
+        summary:
+          "Set a table's sharedWith ACL and nothing else (RW). Body: { sharedWith: [{ principal: user:<uid>|agent:<name>|group:<authentik-group>, access: read|write }] } ([] clears). 200 { changed, sharedWith }; changed is order-blind. 404 unknown table, 400 invalid ACL.",
+        parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
     },
     '/agent/v1/tables/{slug}': {
