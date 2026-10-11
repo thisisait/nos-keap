@@ -31,6 +31,7 @@ const USERS = {
   alice: { 'x-authentik-username': 'alice', 'x-authentik-groups': 'nos-users' },
   bob: { 'x-authentik-username': 'bob', 'x-authentik-groups': 'nos-users' },
   root: { 'x-authentik-username': 'root', 'x-authentik-groups': 'nos-admins' },
+  carol: { 'x-authentik-username': 'carol', 'x-authentik-groups': 'nos-users,nos-managers' },
 } as const;
 
 async function call(
@@ -139,6 +140,39 @@ describe('table-level grades and grants (human door)', () => {
     expect(created.status).toBe(200);
     expect((await call('bob', 'GET', `/api/tables/${rec(created.data).id}`)).status).toBe(404);
     expect((await call('root', 'GET', `/api/tables/${rec(created.data).id}`)).status).toBe(200);
+  });
+});
+
+describe('group grants through the human door', () => {
+  it('a group:<name> grant lists, reads and (with write) writes for members only', async () => {
+    const created = await call('alice', 'POST', '/api/tables', {
+      title: 'Managers board',
+      schema: COLS,
+      visibility: 'private',
+      sharedWith: [{ principal: 'group:nos-managers', access: 'read' }],
+    });
+    expect(created.status, JSON.stringify(created.data)).toBe(200);
+    const gid = rec(created.data).id as string;
+    expect(tables((await call('carol', 'GET', '/api/tables')).data).some((t) => t.id === gid)).toBe(true);
+    expect((await call('carol', 'GET', `/api/tables/${gid}/rows`)).status).toBe(200);
+    expect((await call('carol', 'POST', `/api/tables/${gid}/rows`, { values: { note: 'x' } })).status).toBe(403);
+    expect((await call('bob', 'GET', `/api/tables/${gid}`)).status, 'not a member').toBe(404);
+    await call('alice', 'PATCH', `/api/tables/${gid}`, {
+      sharedWith: [{ principal: 'group:nos-managers', access: 'write' }],
+    });
+    expect((await call('carol', 'POST', `/api/tables/${gid}/rows`, { values: { note: 'x' } })).status).toBe(200);
+  });
+
+  it('a row-level group grant lights up a private table for members', async () => {
+    const created = await call('alice', 'POST', '/api/tables', { title: 'One row out', schema: COLS, visibility: 'private' });
+    const pid = rec(created.data).id as string;
+    await call('alice', 'POST', `/api/tables/${pid}/rows`, {
+      id: 'mgr',
+      values: { note: 'for managers', __shared_with: [{ principal: 'group:nos-managers', access: 'read' }] },
+    });
+    expect(tables((await call('carol', 'GET', '/api/tables')).data).some((t) => t.id === pid)).toBe(true);
+    expect(rows((await call('carol', 'GET', `/api/tables/${pid}/rows`)).data).map((r) => r.id)).toEqual(['mgr']);
+    expect((await call('bob', 'GET', `/api/tables/${pid}/rows`)).status).toBe(404);
   });
 });
 
