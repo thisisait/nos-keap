@@ -51,6 +51,16 @@ describe('principal grammar', () => {
     'user:', // empty name
     `agent:${'a'.repeat(65)}`, // over the uid cap
   ])('rejects %s', (p) => expect(principalSchema.safeParse(p).success).toBe(false));
+
+  // An Authentik group is a principal too (operator ruling 2026-10-11): the
+  // same slug law, so a wildcard or an empty group can never be granted.
+  it.each(['group:nos-managers', 'group:a'])('accepts %s', (p) =>
+    expect(principalSchema.safeParse(p).success).toBe(true),
+  );
+  it.each(['group:', 'group:*', 'group:Nos-Managers', 'group:a:b', 'team:x', 'group:nos%'])(
+    'rejects %s',
+    (p) => expect(principalSchema.safeParse(p).success).toBe(false),
+  );
 });
 
 describe('the uid boundary invariant (settlement #1)', () => {
