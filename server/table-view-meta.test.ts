@@ -141,6 +141,15 @@ describe('validateViewMeta — the generative keys', () => {
     expect(validateViewMeta({ ...GOOD, facets: ['created'] }, COLUMNS)[0]).toMatch(/low-cardinality/);
   });
 
+  it('accepts a facet over a rowRef column — bounded by the referenced rows', () => {
+    // invoice.book_owner -> party: the client picker nOS face renders.
+    const cols = [...COLUMNS, { key: 'book_owner', label: 'Owner', kind: 'rowRef', role: 'dimension', refTable: 'party' }];
+    expect(validateViewMeta({ facets: ['book_owner'] }, cols)).toEqual([]);
+    expect(validateViewMeta({ facets: ['created'] }, cols)).toEqual([
+      'view.facets[0] must name a low-cardinality column, got date',
+    ]);
+  });
+
   it('does NOT validate the offer action — the catalog is the renderer\'s, not the store\'s', () => {
     // KEAP cannot know which actions a given client implements; the client
     // refuses an id it has no arm for. Pinning the list here would mean
