@@ -128,8 +128,10 @@ export type TableVisibilityContract = z.infer<typeof tableVisibilitySchema>;
 
 // ── Principals ───────────────────────────────────────────────────────────────
 
-/** One slug grammar for both namespaces: canonicalUid output for users
- *  (server/uid.ts slugifyUid), the AgentKit client-id roster for agents. */
+/** One slug grammar for every namespace: canonicalUid output for users
+ *  (server/uid.ts slugifyUid), the AgentKit client-id roster for agents, an
+ *  Authentik group name for groups. A group principal matches a HUMAN caller
+ *  whose X-Authentik-Groups holds the name; agent callers carry no groups. */
 const PRINCIPAL_NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 
 export const principalSchema = z
@@ -138,9 +140,9 @@ export const principalSchema = z
   .refine(
     (p) => {
       const [ns, name, ...rest] = p.split(':');
-      return rest.length === 0 && (ns === 'user' || ns === 'agent') && !!name && PRINCIPAL_NAME.test(name);
+      return rest.length === 0 && (ns === 'user' || ns === 'agent' || ns === 'group') && !!name && PRINCIPAL_NAME.test(name);
     },
-    { message: "principal must be user:<canonical-uid> or agent:<name> (slug, max 64)" },
+    { message: "principal must be user:<canonical-uid>, agent:<name> or group:<authentik-group> (slug, max 64)" },
   );
 export type Principal = z.infer<typeof principalSchema>;
 
