@@ -373,10 +373,10 @@ describe('agent door: the sharing-only reconcile route', () => {
   // A create_only table is never re-POSTed by the nOS seeder, so its ACL had
   // no path to change after the first converge. This route sets sharedWith
   // and nothing else, and says honestly whether anything changed.
-  const share = (slug: string, body: unknown, token = 'rw-test-token') =>
+  const share = (slug: string, body: unknown, token = 'rw-test-token', agent = 'seeder') =>
     fetch(`${base}/agent/v1/tables/${slug}/sharing`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-keap-agent': 'seeder' },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-keap-agent': agent },
       body: JSON.stringify(body),
     }).then(async (r) => ({ status: r.status, data: rec(rec(await r.json()).data) }));
   const grant = [{ principal: 'group:nos-managers', access: 'read' }];
@@ -393,7 +393,7 @@ describe('agent door: the sharing-only reconcile route', () => {
   it('sets the ACL, reports changed, and is idempotent', async () => {
     const first = await share('seeded-only', { sharedWith: grant });
     expect(first.status).toBe(200);
-    expect(first.data).toEqual({ changed: true, sharedWith: grant });
+    expect(first.data).toMatchObject({ changed: true, sharedWith: grant, changedBy: 'agent:seeder' });
     expect((await share('seeded-only', { sharedWith: grant })).data.changed).toBe(false);
     // the grant is live for a member on the human door
     expect((await call('carol', 'GET', '/api/tables/seeded-only')).status).toBe(200);
@@ -421,6 +421,24 @@ describe('agent door: the sharing-only reconcile route', () => {
     const after = await get();
     expect(after.sharedWith).toEqual([]);
     expect(after.schema).toEqual(before.schema);
+  });
+
+  it('records which agent last changed the ACL; a no-op keeps the record', async () => {
+    const g = [{ principal: 'group:nos-users', access: 'read' }];
+    const set = await share('seeded-only', { sharedWith: g }, 'rw-test-token', 'curator');
+    expect(set.data).toMatchObject({ changed: true, changedBy: 'agent:curator' });
+    expect(typeof set.data.changedAt).toBe('number');
+    const noop = await share('seeded-only', { sharedWith: g }, 'rw-test-token', 'other');
+    expect(noop.data).toMatchObject({ changed: false, changedBy: 'agent:curator', changedAt: set.data.changedAt });
+  });
+
+  it("refuses a table the agent seeder does not own (a person's table)", async () => {
+    const mk = await call('alice', 'POST', '/api/tables', { title: 'Alice private', schema: COLS, visibility: 'private' });
+    expect(mk.status).toBe(200);
+    const id = String(rec(mk.data).id);
+    const r = await share(id, { sharedWith: [{ principal: 'group:nos-users', access: 'write' }] });
+    expect(r.status).toBe(403);
+    expect(rec((await call('alice', 'GET', `/api/tables/${id}`)).data).sharedWith ?? []).toEqual([]);
   });
 
   it('refuses RO, an unknown table, a bad principal and a missing body', async () => {
