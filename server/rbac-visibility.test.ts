@@ -4,7 +4,14 @@ import {
   readableVisibilities,
   readableVisibilitiesFor,
   visibilityGrantsRead,
+  canReadTableAs,
+  canWriteTableAs,
+  canReadRowAs,
+  canWriteRowAs,
+  principalsOf,
+  type ShareCaller,
 } from './rbac';
+import type { ShareEntry } from '../shared/contracts/visibility';
 
 /**
  * S2⁶ §4 — the object-graph visibility ladder. These assert the exact SQL IN()
@@ -99,5 +106,46 @@ describe('visibilityGrantsRead — the row-level check semantics', () => {
   it('shared is granted to every rank; an unknown value is denied', () => {
     for (const rank of [1, 2, 3, 4]) expect(visibilityGrantsRead('shared', rank)).toBe(true);
     expect(visibilityGrantsRead('nonsense', 1)).toBe(false);
+  });
+});
+
+describe('group grants — a caller matches through its Authentik groups', () => {
+  const table = (sharedWith: ShareEntry[]) => ({ ownerId: 'alice', visibility: 'private', sharedWith });
+  const carol: ShareCaller = { principal: 'user:carol', id: 'carol', isAdmin: false, groups: ['nos-managers'] };
+
+  it('a group grant opens reads for a member', () => {
+    expect(canReadTableAs(table([{ principal: 'group:nos-managers', access: 'read' }]), carol)).toBe(true);
+    expect(canWriteTableAs(table([{ principal: 'group:nos-managers', access: 'read' }]), carol)).toBe(false);
+  });
+
+  it('the strongest matching grant wins (user read + group write = write)', () => {
+    const t = table([
+      { principal: 'user:carol', access: 'read' },
+      { principal: 'group:nos-managers', access: 'write' },
+    ]);
+    expect(canWriteTableAs(t, carol)).toBe(true);
+    expect(canWriteRowAs(t, undefined, carol)).toBe(true);
+  });
+
+  it('a row-level group grant reaches the row', () => {
+    const sharing = { sharedWith: [{ principal: 'group:nos-managers' as const, access: 'read' as const }] };
+    expect(canReadRowAs(table([]), sharing, carol)).toBe(true);
+  });
+
+  it('a non-member, and an agent caller, never match a group grant', () => {
+    const t = table([{ principal: 'group:nos-managers', access: 'write' }]);
+    const dave: ShareCaller = { principal: 'user:dave', id: 'dave', isAdmin: false, groups: ['nos-users'] };
+    const agent: ShareCaller = { principal: 'agent:seeder', id: 'nos-agent', isAdmin: false, groups: [] };
+    expect(canReadTableAs(t, dave)).toBe(false);
+    expect(canReadTableAs(t, agent)).toBe(false);
+    expect(principalsOf(agent)).toEqual(['agent:seeder']);
+  });
+
+  it('a header group outside the slug law never becomes a principal', () => {
+    // it would reach a LIKE pattern in tables.ts; '%' there is a wildcard
+    expect(principalsOf({ ...carol, groups: ['nos-managers', '%', 'Bad Group'] })).toEqual([
+      'user:carol',
+      'group:nos-managers',
+    ]);
   });
 });
