@@ -48,6 +48,7 @@ import {
   tierRank,
   canCreateTables,
   canReadTableAs,
+  principalsOf,
   canWriteTableAs,
   canReadRowAs,
   canWriteRowAs,
@@ -551,7 +552,7 @@ export function registerApiRoutes(app: Express) {
   // Absence-safe read guard: unreadable = 404, never a 403 that leaks existence.
   const tableForRead = (req: Request, res: Response) => {
     const t = getTable(req.params.id);
-    if (!t || !(canReadTableAs(t, callerOf(req)) || hasRowGrantFor(t.id, callerOf(req).principal))) {
+    if (!t || !(canReadTableAs(t, callerOf(req)) || hasRowGrantFor(t.id, principalsOf(callerOf(req))))) {
       fail(res, 404, 'unknown table');
       return null;
     }
@@ -714,7 +715,7 @@ export function registerApiRoutes(app: Express) {
   app.post('/api/tables/:id/rows', async (req, res) => {
     const t = getTable(req.params.id);
     const c = req.user && callerOf(req);
-    if (!t || !c || !(canReadTableAs(t, c) || hasRowGrantFor(t.id, c.principal))) {
+    if (!t || !c || !(canReadTableAs(t, c) || hasRowGrantFor(t.id, principalsOf(c)))) {
       return fail(res, 404, 'unknown table');
     }
     const rawValues = req.body?.values;

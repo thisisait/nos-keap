@@ -29,6 +29,7 @@ import {
   tierRank,
   visibilityGrantsRead,
   readableVisibilities,
+  principalsOf,
   type TableVisibility,
 } from './rbac';
 
@@ -127,15 +128,17 @@ export function listTables(actor: TableActor): TableInfo[] {
   // grant implies the grantee sees the table's existence — settlement #3).
   const vis = readableVisibilities(tierRank(actor.groups));
   const placeholders = vis.map(() => '?').join(',');
-  const principal = `user:${actor.id}`;
+  // The caller's principal set (own + group:<g>) — any member matches.
+  const pats = principalsOf({ ...actor, principal: `user:${actor.id}` as Principal }).map((p) => `%"${p}"%`);
+  const anyLike = (col: string) => pats.map(() => `${col} LIKE ?`).join(' OR ');
   const rows = d
     .prepare(
       `SELECT * FROM data_tables
-       WHERE user_id = ? OR visibility IN (${placeholders}) OR shared_with LIKE ?
-          OR EXISTS (SELECT 1 FROM table_rows tr WHERE tr.table_id = data_tables.id AND tr.sharing LIKE ?)
+       WHERE user_id = ? OR visibility IN (${placeholders}) OR ${anyLike('shared_with')}
+          OR EXISTS (SELECT 1 FROM table_rows tr WHERE tr.table_id = data_tables.id AND (${anyLike('tr.sharing')}))
        ORDER BY updated_at DESC`,
     )
-    .all(actor.id, ...vis, `%"${principal}"%`, `%"${principal}"%`);
+    .all(actor.id, ...vis, ...pats, ...pats);
   return (rows as DataTableDbRow[]).map((r) => withCapabilities(mapTable(r)));
 }
 
@@ -253,27 +256,20 @@ export function updateTableSharing(id: string, sharedWith: TableInfo['sharedWith
     .run(JSON.stringify(sharedWith), id);
 }
 
-/** Does ANY row of this table grant the principal? A row grant implies the
- *  grantee sees the table's EXISTENCE (settlement #3) — this is that check.
- *  ponytail: LIKE over the sharing JSON — principals are exact quoted strings
- *  in a column only this module writes, so the match is precise; a real index
- *  arrives if row-sharing ever outgrows personal scale. */
-export function hasRowGrantFor(tableId: string, principal: Principal): boolean {
+/** Does ANY row of this table grant one of the principals? A row grant
+ *  implies the grantee sees the table's EXISTENCE (settlement #3).
+ *  ponytail: LIKE over the sharing JSON — principals are exact quoted slug
+ *  strings in a column only this module writes, so the match is precise; a
+ *  real index arrives if row-sharing ever outgrows personal scale. */
+export function hasRowGrantFor(tableId: string, principals: Principal[]): boolean {
+  if (!principals.length) return false;
+  const any = principals.map(() => 'sharing LIKE ?').join(' OR ');
   return Boolean(
     db
       .getDb()
-      .prepare("SELECT 1 FROM table_rows WHERE table_id = ? AND sharing LIKE ? LIMIT 1")
-      .get(tableId, `%"${principal}"%`),
+      .prepare(`SELECT 1 FROM table_rows WHERE table_id = ? AND (${any}) LIMIT 1`)
+      .get(tableId, ...principals.map((p) => `%"${p}"%`)),
   );
-}
-
-/** Tables whose ROWS grant the principal, for the listing (same LIKE law). */
-export function tablesWithRowGrantsFor(principal: Principal): Set<string> {
-  const rows = db
-    .getDb()
-    .prepare("SELECT DISTINCT table_id FROM table_rows WHERE sharing LIKE ?")
-    .all(`%"${principal}"%`) as Array<{ table_id: string }>;
-  return new Set(rows.map((r) => r.table_id));
 }
 
 /**
