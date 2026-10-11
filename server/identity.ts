@@ -91,8 +91,9 @@ export function identityMiddleware(req: Request, res: Response, next: NextFuncti
     req.user = LOCAL_DEV_USER;
     return next();
   }
+  // The outpost joins groups with '|'; ',' kept for other mappings (face: /[|,]/).
   const groups = (header(req, 'x-authentik-groups') ?? '')
-    .split(',')
+    .split(/[|,]/)
     .map((g) => g.trim())
     .filter(Boolean);
   const email = header(req, 'x-authentik-email');
