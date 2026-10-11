@@ -18,6 +18,7 @@
  *  transcript visibility imports the same module). This module keeps only the
  *  tier→rank resolution and the grant checks. */
 import {
+  principalSchema,
   tableVisibilitySchema,
   VISIBILITY_MIN_RANK,
   type Principal,
@@ -81,9 +82,11 @@ export function canCreateTables(rank: number): boolean {
 
 // ── dtt-share-model: principal-aware access (the human door's full model) ────
 
-export function grantFor(sharedWith: ShareEntry[] | undefined, principal: Principal): 'read' | 'write' | null {
-  const e = sharedWith?.find((x) => x.principal === principal);
-  return e ? e.access : null;
+/** Strongest access any entry grants to ANY of the caller's principals. */
+export function grantFor(sharedWith: ShareEntry[] | undefined, principals: Principal[]): 'read' | 'write' | null {
+  const hits = sharedWith?.filter((x) => principals.includes(x.principal)) ?? [];
+  if (hits.some((x) => x.access === 'write')) return 'write';
+  return hits.length ? 'read' : null;
 }
 
 /** Most-restrictive composition of the table grade and a row's narrowing
@@ -104,6 +107,14 @@ export interface ShareCaller {
   groups: string[];
 }
 
+/** The caller's own principal plus group:<g> per Authentik group. Groups
+ *  outside the slug law are dropped — they could never be granted, and the
+ *  set reaches a LIKE pattern (tables.ts). Agent callers carry no groups. */
+export function principalsOf(c: ShareCaller): Principal[] {
+  const groups = c.groups.map((g) => `group:${g}`).filter((p) => principalSchema.safeParse(p).success);
+  return [c.principal, ...groups];
+}
+
 interface TableLike {
   ownerId: string;
   visibility: string;
@@ -115,7 +126,7 @@ interface TableLike {
  *  implied by the row grant, rows are filtered per row below.) */
 export function canReadTableAs(t: TableLike, c: ShareCaller): boolean {
   if (c.isAdmin || t.ownerId === c.id) return true;
-  if (grantFor(t.sharedWith, c.principal)) return true;
+  if (grantFor(t.sharedWith, principalsOf(c))) return true;
   return visibilityGrantsRead(t.visibility, tierRank(c.groups));
 }
 
@@ -123,7 +134,7 @@ export function canReadTableAs(t: TableLike, c: ShareCaller): boolean {
  *  capability the old owner-or-admin gate could not express. */
 export function canWriteTableAs(t: TableLike, c: ShareCaller): boolean {
   if (c.isAdmin || t.ownerId === c.id) return true;
-  return grantFor(t.sharedWith, c.principal) === 'write';
+  return grantFor(t.sharedWith, principalsOf(c)) === 'write';
 }
 
 /** Row READ: admin, table owner, row owner, any grant (table ∪ row — grants
@@ -132,7 +143,7 @@ export function canWriteTableAs(t: TableLike, c: ShareCaller): boolean {
 export function canReadRowAs(t: TableLike, sharing: RowSharing | undefined, c: ShareCaller): boolean {
   if (c.isAdmin || t.ownerId === c.id) return true;
   if (sharing?.owner === c.principal) return true;
-  if (grantFor(t.sharedWith, c.principal) || grantFor(sharing?.sharedWith, c.principal)) return true;
+  if (grantFor(t.sharedWith, principalsOf(c)) || grantFor(sharing?.sharedWith, principalsOf(c))) return true;
   return visibilityGrantsRead(effectiveGrade(t.visibility, sharing?.visibility), tierRank(c.groups));
 }
 
@@ -141,8 +152,8 @@ export function canWriteRowAs(t: TableLike, sharing: RowSharing | undefined, c: 
   if (c.isAdmin || t.ownerId === c.id) return true;
   if (sharing?.owner === c.principal) return true;
   return (
-    grantFor(t.sharedWith, c.principal) === 'write' ||
-    grantFor(sharing?.sharedWith, c.principal) === 'write'
+    grantFor(t.sharedWith, principalsOf(c)) === 'write' ||
+    grantFor(sharing?.sharedWith, principalsOf(c)) === 'write'
   );
 }
 
