@@ -30,6 +30,7 @@ const USERS = {
   alice: { 'x-authentik-username': 'alice', 'x-authentik-groups': 'nos-users' },
   bob: { 'x-authentik-username': 'bob', 'x-authentik-groups': 'nos-users' },
   eve: { 'x-authentik-username': 'eve', 'x-authentik-groups': 'nos-guests' },
+  carl: { 'x-authentik-username': 'carl', 'x-authentik-groups': 'nos-users' },
   root: { 'x-authentik-username': 'root', 'x-authentik-groups': 'nos-admins' },
 } as const;
 
@@ -121,6 +122,12 @@ describe('a 502-row table: the doors reach past the first page', () => {
     const r = await call('agent', 'GET', `/agent/v1/tables/${shared}/rows/r0000`);
     expect(r.status).toBe(200);
     expect(rec(r.data).__id).toBe('r0000');
+  });
+
+  it("a write grantee may not widen the oldest row's sharing", async () => {
+    await call('alice', 'PATCH', `/api/tables/${shared}`, { sharedWith: [{ principal: 'user:carl', access: 'write' }] });
+    const widen = await call('carl', 'POST', `/api/tables/${shared}/rows`, { id: 'r0000', values: { __visibility: null } });
+    expect(widen.status).toBe(403);
   });
 
   it('the narrowed oldest row: bob is refused its history, admin can delete it', async () => {

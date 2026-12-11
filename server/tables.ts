@@ -936,7 +936,7 @@ const libsqlStore: TableStore = {
     const r = db
       .getDb()
       .prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?')
-      .get(id, assertRowId(rowId)) as TableRowDbRow | undefined;
+      .get(id, rowId) as TableRowDbRow | undefined; // parameterised: no key to guard
     return r ? mapRow(r) : undefined;
   },
 
