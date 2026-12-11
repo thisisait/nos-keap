@@ -137,10 +137,14 @@ export function validateColumnConcepts(
  * 'erase' is for personal data: the delete removes the earlier copies and the
  * row's derived copies and leaves ONE tombstone (op, actor, time, no data).
  * libsql only. Reach and limits: docs/specs/table-graph-metadata-spec.md §8.
+ * Strict and required: a typo (`{}`, `onDelte`) must 400, not parse to 'keep'
+ * and quietly switch an erasure policy off.
  */
-export const tableHistorySchema = z.object({
-  onDelete: z.enum(['keep', 'erase']).default('keep'),
-});
+export const tableHistorySchema = z
+  .object({
+    onDelete: z.enum(['keep', 'erase']),
+  })
+  .strict();
 export type TableHistory = z.infer<typeof tableHistorySchema>;
 
 export const tableSchemaSchema = z
