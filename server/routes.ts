@@ -719,7 +719,10 @@ export function registerApiRoutes(app: Express) {
       // Per-row visibility: absence-safe — a row the caller cannot read is
       // simply not in the page (a row-only grantee sees exactly their rows).
       const c = callerOf(req);
-      const page = await storeFor(t.driver).listRows(t.id, parsed.data);
+      // Row-only grantee: the store lists only rows naming the caller, so the
+      // cursor never crosses a hidden row (same rule as the agent door).
+      const only = canReadTableAs(t, c) ? undefined : principalsOf(c);
+      const page = await storeFor(t.driver).listRows(t.id, parsed.data, only);
       ok(res, { rows: page.rows.filter((r) => canReadRowAs(t, r.sharing, c)), nextCursor: page.nextCursor ?? null });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'query failed');

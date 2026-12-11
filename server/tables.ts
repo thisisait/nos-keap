@@ -61,7 +61,9 @@ export interface TableStore {
   available(): boolean;
   createTable(ownerId: string, req: CreateTableRequest): Promise<TableInfo>;
   dropTable(id: string): Promise<void>;
-  listRows(id: string, q: ListRowsQuery): Promise<{ rows: TableRow[]; nextCursor?: string }>;
+  /** `only`: rows whose sharing names one of these principals (owner or
+   *  grant), so a row-only grantee's page and cursor never cross a hidden row. */
+  listRows(id: string, q: ListRowsQuery, only?: Principal[]): Promise<{ rows: TableRow[]; nextCursor?: string }>;
   /** One row by primary key — the doors' existence/sharing check. A scan of
    *  the first page missed every row past it (review 2026-12-11). */
   getRow(id: string, rowId: string): Promise<TableRow | undefined>;
@@ -332,13 +334,17 @@ export function sharingChangeOf(id: string): { changedBy: string | null; changed
  *  real index arrives if row-sharing ever outgrows personal scale. */
 export function hasRowGrantFor(tableId: string, principals: Principal[]): boolean {
   if (!principals.length) return false;
-  const any = principals.map(() => 'sharing LIKE ?').join(' OR ');
+  const n = sharingNames(principals);
   return Boolean(
-    db
-      .getDb()
-      .prepare(`SELECT 1 FROM table_rows WHERE table_id = ? AND (${any}) LIMIT 1`)
-      .get(tableId, ...principals.map((p) => `%"${p}"%`)),
+    db.getDb().prepare(`SELECT 1 FROM table_rows WHERE table_id = ? AND ${n.sql} LIMIT 1`).get(tableId, ...n.params),
   );
+}
+
+/** table_rows.sharing names one of the principals. Names are [a-z0-9-]
+ *  (principalSchema), so the LIKE carries no wildcard to escape. */
+function sharingNames(principals: Principal[]): { sql: string; params: string[] } {
+  if (!principals.length) return { sql: '0', params: [] };
+  return { sql: `(${principals.map(() => 'sharing LIKE ?').join(' OR ')})`, params: principals.map((p) => `%"${p}"%`) };
 }
 
 /**
@@ -1142,10 +1148,13 @@ const libsqlStore: TableStore = {
     );
   },
 
-  async listRows(id, q) {
+  async listRows(id, q, only) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
-    const { sql, params } = filterClause(t.schema, q.filter);
+    const f = filterClause(t.schema, q.filter);
+    const n = only ? sharingNames(only) : undefined;
+    const sql = n ? `${f.sql} AND ${n.sql}` : f.sql;
+    const params = n ? [...f.params, ...n.params] : f.params;
     const keys = new Set(t.schema.columns.map((c) => c.key));
     const cur = q.cursor ? decodeCursor(q.cursor) : undefined;
     const d = db.getDb();

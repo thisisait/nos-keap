@@ -170,6 +170,19 @@ describe('a narrow principal reaches only its grants', () => {
       expect((await call('narrow-x', m, p, b)).status, `${m} ${p}`).toBe(403);
     }
   });
+
+  it('a row-only grantee pages only its rows: no cursor over hidden ones', async () => {
+    for (const q of ['order=stable', '', 'sort_column=note&sort_dir=desc', 'sort_column=note']) {
+      const r = await call('narrow-x', 'GET', `/agent/v1/tables/tc/rows?limit=1&${q}`);
+      expect(r.status, q).toBe(200);
+      expect(rowsOf(r.data).map((x) => x.__id), q).toEqual(['c1']);
+      expect(r.data.nextCursor, q).toBeNull();
+    }
+    const f = encodeURIComponent(JSON.stringify([{ column: 'note', op: 'eq', value: 'hidden' }]));
+    const h = await call('narrow-x', 'GET', `/agent/v1/tables/tc/rows?limit=1&filter=${f}`);
+    expect(rowsOf(h.data)).toEqual([]);
+    expect(h.data.nextCursor).toBeNull();
+  });
 });
 
 describe('an estate principal behaves exactly as before', () => {

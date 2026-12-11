@@ -247,9 +247,12 @@ export const rustfsStore: TableStore = {
     db.deleteObject(`table-${id}`);
   },
 
-  async listRows(id, q) {
+  async listRows(id, q, only) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
+    // ponytail: hasRowGrantFor reads libsql only, so no row-only grantee reaches
+    // a rustfs table today; filter by sharing here if that changes.
+    if (only) throw new Error('a row-only listing is not supported on rustfs');
     // The scan leg pages by OFFSET, so it cannot keep order=stable's promise.
     if (q.order === 'stable' && q.filter.length) throw new Error('order=stable with a filter is not supported on rustfs');
     if (!q.filter.length && !q.sort) {

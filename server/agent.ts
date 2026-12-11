@@ -1129,8 +1129,11 @@ export function registerAgentRoutes(app: Express) {
         expand,
       });
       if (!q.success) return fail(res, 400, q.error.issues[0]?.message ?? 'invalid query');
-      const page = await storeFor(t.driver).listRows(t.id, q.data);
       const c = narrowOf(req);
+      // Without table read the store lists only rows naming the caller: a page
+      // or cursor over hidden rows names their ids and counts filter matches.
+      const only = c && !canReadTableAs(masked(t), c) ? [c.principal] : undefined;
+      const page = await storeFor(t.driver).listRows(t.id, q.data, only);
       const rows = c ? page.rows.filter((r) => canReadRowAs(masked(t), r.sharing, c)) : page.rows;
       const { nextCursor } = page;
       // FLAT values — the seeder reads a top-level `slug` off each row — plus the

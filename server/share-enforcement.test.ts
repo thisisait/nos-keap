@@ -271,6 +271,21 @@ describe('row-level narrowing, grants and the __ meta keys (human door)', () => 
     // absence-safe: the hidden row's delete reads as unknown, not forbidden
     expect((await call('bob', 'DELETE', `/api/tables/${pid}/rows/hidden`)).status).toBe(404);
   });
+
+  it('a row-only grantee pages only its rows: no cursor over hidden ones', async () => {
+    const pid = rec((await call('alice', 'POST', '/api/tables', { title: 'Paged', schema: COLS, visibility: 'private' })).data).id as string;
+    await call('alice', 'POST', `/api/tables/${pid}/rows`, { id: 'h1', values: { note: 'no' } });
+    await call('alice', 'POST', `/api/tables/${pid}/rows`, {
+      id: 'g1',
+      values: { note: 'yes', __shared_with: [{ principal: 'user:bob', access: 'read' }] },
+    });
+    await call('alice', 'POST', `/api/tables/${pid}/rows`, { id: 'h2', values: { note: 'no' } });
+    for (const q of ['order=stable', '', 'sort_column=note']) {
+      const r = await call('bob', 'GET', `/api/tables/${pid}/rows?limit=1&${q}`);
+      expect(rows(r.data).map((x) => x.id), q).toEqual(['g1']);
+      expect(rec(r.data).nextCursor, q).toBeNull();
+    }
+  });
 });
 
 describe('declaration PATCH keeps the CORPUS in sync (card + projected rows)', () => {
