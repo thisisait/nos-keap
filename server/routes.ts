@@ -710,6 +710,7 @@ export function registerApiRoutes(app: Express) {
       sort: req.query.sort_column
         ? { column: String(req.query.sort_column), dir: req.query.sort_dir === 'desc' ? 'desc' : 'asc' }
         : undefined,
+      order: req.query.order ? String(req.query.order) : undefined,
       cursor: req.query.cursor ? String(req.query.cursor) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
     });

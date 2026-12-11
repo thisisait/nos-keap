@@ -786,7 +786,9 @@ export function filterClause(schema: TableSchema, filters: RowFilter[]): { sql: 
  */
 type KeysetCursor = { a: number; k: number; i: string; t: 0 | 1; x: string[] };
 const SEEN_CAP = 32; // keeps a cursor short enough for a URL
-type ListCursor = { o: number } | KeysetCursor;
+/** order=stable: the (created_at, row_id) of the last row read — neither is ever rewritten. */
+type StableCursor = { c: number; r: string };
+type ListCursor = { o: number } | KeysetCursor | StableCursor;
 const encodeCursor = (c: ListCursor) => Buffer.from(JSON.stringify(c)).toString('base64url');
 const badCursor = (): never => {
   throw new Error('invalid cursor');
@@ -804,6 +806,9 @@ function decodeCursor(s: string): ListCursor {
   const ids = Array.isArray(x) && x.length <= SEEN_CAP && x.every((v) => typeof v === 'string');
   if (ids && int(c.a) && Number.isFinite(c.k) && typeof c.i === 'string' && (c.t === 0 || c.t === 1)) {
     return { a: c.a as number, k: c.k as number, i: c.i, t: c.t, x: x as string[] };
+  }
+  if (c && typeof c === 'object' && Number.isSafeInteger(c.c) && typeof c.r === 'string') {
+    return { c: c.c as number, r: c.r };
   }
   return badCursor();
 }
@@ -1145,6 +1150,27 @@ const libsqlStore: TableStore = {
     const keys = new Set(t.schema.columns.map((c) => c.key));
     const cur = q.cursor ? decodeCursor(q.cursor) : undefined;
     const d = db.getDb();
+    if (q.order === 'stable') {
+      // Oldest first over (created_at, row_id): no write changes either, so a
+      // row present for the whole walk is read exactly once, one inserted
+      // mid-walk at most once (its creation may sort behind the cursor).
+      // ponytail: no (table_id, created_at) index, each page sorts the table.
+      const s = cur ? ('c' in cur ? cur : badCursor()) : { c: Number.MIN_SAFE_INTEGER, r: '' };
+      const C = 'IFNULL(created_at, 0)';
+      const rows = d
+        .prepare(
+          `SELECT * FROM table_rows WHERE table_id = ? ${sql} AND (${C}, row_id) > (?, ?) ORDER BY ${C}, row_id LIMIT ?`,
+        )
+        .all(id, ...params, s.c, s.r, q.limit + 1) as TableRowDbRow[];
+      const page = rows.slice(0, q.limit);
+      const last = page[page.length - 1];
+      const out = page.map(mapRow);
+      expandRowRefs(t.schema, out, q.expand ?? []);
+      return {
+        rows: out,
+        nextCursor: rows.length > q.limit ? encodeCursor({ c: last.created_at ?? 0, r: last.row_id }) : undefined,
+      };
+    }
     if (q.sort) {
       if (!keys.has(q.sort.column)) throw new Error(`unknown sort column: ${q.sort.column}`);
       // ponytail: a sorted listing still pages by OFFSET, so a write that moves
@@ -1160,9 +1186,11 @@ const libsqlStore: TableStore = {
     }
     // Keyset walk, newest first, over rows last written at or before `a` (page
     // 1's second); then a tail, oldest first, of every row written since. A row
-    // rewritten mid-walk leaves the unread part for the tail, so it is never
-    // skipped; one rewritten in a later second after it was read comes back in
-    // the tail. `x` keeps second `a`'s rows the snapshot part already gave.
+    // rewritten mid-walk leaves the unread part for the tail; one rewritten
+    // after it was read comes back in the tail. `x` keeps second `a`'s rows the
+    // snapshot part already gave. ponytail: at least once, and a row stamped in
+    // the last tail row's second with a smaller row_id is missed; walkers pass
+    // order=stable (KF4).
     const now = Math.floor(Date.now() / 1000);
     let st: KeysetCursor = cur ? ('a' in cur ? cur : badCursor()) : { a: now, k: now, i: '', t: 0, x: [] };
     const U = 'IFNULL(updated_at, 0)';

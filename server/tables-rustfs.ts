@@ -250,8 +250,11 @@ export const rustfsStore: TableStore = {
   async listRows(id, q) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
+    // The scan leg pages by OFFSET, so it cannot keep order=stable's promise.
+    if (q.order === 'stable' && q.filter.length) throw new Error('order=stable with a filter is not supported on rustfs');
     if (!q.filter.length && !q.sort) {
-      // Fast path: page straight off the object listing.
+      // Fast path: page straight off the object listing, by key — the row id,
+      // which no write moves, so it already is order=stable.
       const page = await listKeys(`tables/${id}/rows/`, q.limit, q.cursor || undefined);
       return { rows: await fetchRows(id, page.keys), nextCursor: page.nextToken };
     }

@@ -274,6 +274,13 @@ export type RowFilter = z.infer<typeof rowFilterSchema>;
 export const listRowsQuerySchema = z.object({
   filter: z.array(rowFilterSchema).max(16).default([]),
   sort: z.object({ column: z.string(), dir: z.enum(['asc', 'desc']) }).optional(),
+  /**
+   * Absent = newest first (the UI), a walk that is at least once. 'stable' =
+   * the walk for tools: oldest first by creation, a key no write moves, so a
+   * row present for the whole walk is read exactly once and one inserted
+   * mid-walk at most once. Not with `sort`; the cursor belongs to its order.
+   */
+  order: z.enum(['stable']).optional(),
   cursor: z.string().optional(),
   limit: z.number().int().positive().max(500).default(50),
   /**
@@ -284,7 +291,7 @@ export const listRowsQuerySchema = z.object({
    * it is the expansion that must be bounded, not the schema.
    */
   expand: z.array(z.string()).max(4).default([]),
-});
+}).refine((q) => !(q.order && q.sort), { message: 'order=stable cannot be combined with sort' });
 export type ListRowsQuery = z.infer<typeof listRowsQuerySchema>;
 
 /**
