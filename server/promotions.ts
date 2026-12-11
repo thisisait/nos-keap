@@ -63,18 +63,24 @@ function brokenAnchors(draft: ObjectDraft): string[] {
   return anchorNodeIds(refs).filter((a) => !getNode(a));
 }
 
+/** Every draft check propose() runs; callers that save a capture first
+ *  (OKF import) run it before the save so a refused draft leaves nothing. */
+export function validateDraft(draft: ObjectDraft): void {
+  assertDraftId(draft);
+  if (!draft?.type || !draft?.title) throw new Error('object draft needs type + title');
+  const broken = brokenAnchors(draft);
+  if (broken.length) throw new Error(`draft anchors unknown taxonomy nodes: ${broken.join(', ')}`);
+}
+
 export function propose(
   captureId: string,
   draft: ObjectDraft,
   rationale: string | undefined,
   proposedBy: string,
 ): { id: string } {
-  assertDraftId(draft);
+  validateDraft(draft);
   const capture = db.getAllMetadataApi('', true).find((c) => c.id === captureId);
   if (!capture) throw new Error(`unknown capture ${captureId}`);
-  if (!draft?.type || !draft?.title) throw new Error('object draft needs type + title');
-  const broken = brokenAnchors(draft);
-  if (broken.length) throw new Error(`draft anchors unknown taxonomy nodes: ${broken.join(', ')}`);
   // One open proposal per capture — a re-proposal updates it.
   const existing = db.openPromotions()
     .find((p) => p.captureId === captureId);

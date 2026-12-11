@@ -26,7 +26,7 @@ import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import YAML from 'yaml';
 import * as db from './db';
 import { normalizeAndSaveCapture } from './intake';
-import { propose } from './promotions';
+import { propose, validateDraft } from './promotions';
 import { isReservedObjectId } from './objects';
 
 /** Canonical content hash — the dedupe key next to id. */
@@ -143,6 +143,8 @@ export function importBundle(zip: Uint8Array, importedBy: string): ImportReport 
           continue;
         }
       }
+      // propose() refusing after the save would orphan the capture.
+      validateDraft(draft);
       // Through the intake review queue — never straight into the corpus.
       const captureId = `okf-${crypto.createHash('sha1').update(name + (draft.id ?? '')).digest('hex').slice(0, 24)}`;
       normalizeAndSaveCapture(

@@ -73,4 +73,17 @@ describe('OKF round trip with a table', () => {
     expect(report.errors).toEqual([]);
     expect(report.skippedDerived).toBe(2);
   });
+
+  it('reports a draft anchored to an unknown node and saves no capture for it', () => {
+    const zip = zipSync({
+      'objects/note/bad-anchor.md': strToU8('---\ntype: note\ntitle: Bad anchor\n---\n\nSee [[no-such-node-kf6]].\n'),
+    });
+    const before = db.getAllMetadataApi('', true).filter((c) => c.id.startsWith('okf-')).length;
+    const report = okf.importBundle(zip, 'moderator');
+    expect(report.queued).toBe(0);
+    expect(report.errors).toEqual([
+      { file: 'objects/note/bad-anchor.md', error: 'draft anchors unknown taxonomy nodes: no-such-node-kf6' },
+    ]);
+    expect(db.getAllMetadataApi('', true).filter((c) => c.id.startsWith('okf-'))).toHaveLength(before);
+  });
 });
