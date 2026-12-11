@@ -105,6 +105,13 @@ export interface FsSyncResult {
   skipped: number;
   users: string[];
   tookMs: number;
+  /** Per-phase wall time, so a stall names its phase (walk / index / upsert / prune). */
+  tookMsWalk: number;
+  tookMsIndex: number;
+  tookMsUpsert: number;
+  tookMsPrune: number;
+  /** Set when the pass (or one users/<uid> readdir) failed; the pass never throws. */
+  error?: string;
   /** True when a prune was REFUSED because the found-set could not be trusted
    *  (cap hit, or a walk truncated by an unreadable subtree). Surfaced so a
    *  silent refusal is observable rather than looking like "nothing to remove". */
@@ -412,184 +419,233 @@ export function parseCardFrontmatter(raw: string | undefined): {
 
 /**
  * One full mirror pass: walk every <uid>/ under USER_FILES_DIR, upsert
- * changed files, prune fs-sourced objects whose file is gone.
+ * changed files, prune fs-sourced objects whose file is gone. Never throws —
+ * a failure lands in result.error and lastRun, like syncMapping.
  */
 export function syncUserFiles(): FsSyncResult {
   const t0 = Date.now();
   const result: FsSyncResult = {
     configured: Boolean(USER_FILES_DIR),
     scanned: 0, upserted: 0, removed: 0, unchanged: 0, skipped: 0,
-    users: [], tookMs: 0,
+    users: [], tookMs: 0, tookMsWalk: 0, tookMsIndex: 0, tookMsUpsert: 0, tookMsPrune: 0,
   };
-  if (!USER_FILES_DIR || !existsSync(USER_FILES_DIR)) {
-    result.tookMs = Date.now() - t0;
-    lastRun = { at: new Date().toISOString(), result };
-    return result;
-  }
-
-  const found: UserFoundFile[] = [];
-  // False once any user subtree hits an unreadable dir — see the prune rule below.
-  let walkComplete = true;
-  const dirSink = new Map<string, Map<string, DirAgg>>();
-  for (const rawDir of readdirSync(USER_FILES_DIR)) {
-    if (rawDir.startsWith('.')) continue;
-    const userDir = path.join(USER_FILES_DIR, rawDir); // FS path uses the RAW name
-    const st = lstatSync(userDir, { throwIfNoEntry: false });
-    if (!st?.isDirectory()) continue;
-    // OWNER key is the canonical slug of the folder name — the SAME transform
-    // the identity middleware applies to X-Authentik-Username, so a user's
-    // mirrored files and their DB rows share one owner. Bone already writes
-    // canonical slug folders, so this is a no-op for live trees; it just makes
-    // the match KEAP-enforced rather than Bone-dependent. Skip folders that
-    // canonicalise to empty (e.g. '...').
-    const uid = canonicalUid(rawDir);
-    if (!uid) continue;
-    result.users.push(uid);
-    const uidSink = new Map<string, DirAgg>();
-    dirSink.set(uid, uidSink);
-    // Only the knowledge classes sync — agents/ scratch stays out of the corpus.
-    for (const top of readdirSync(userDir)) {
-      if (!SYNC_DIRS.has(top)) continue;
-      const topDir = path.join(userDir, top);
-      const ts = lstatSync(topDir, { throwIfNoEntry: false });
-      if (ts?.isDirectory() && !walkUser(uid, topDir, top, found, uidSink)) walkComplete = false;
-    }
-  }
-  userDirStats = new Map([...dirSink].map(([uid, m]) => [uid, rollupDirStats(m)]));
-  result.scanned = found.length;
-  if (found.length >= MAX_FILES) result.skipped = -1; // sentinel: tree was capped
-
-  // Existing fs-sourced objects, keyed by id — the prune set starts as all.
-  const existing = new Map(
-    db.getObjects('', true)
-      .filter((o) => o.frontmatter?.source === 'fs')
-      .map((o) => [o.id, o]),
-  );
-
   let changed = false;
-  let danglingAnchors = 0;
-  for (const f of found) {
-    // Hashed id (URL-safe for GET /api/objects/:id); the path itself is data.
-    const id = `fs:${f.uid}:${crypto.createHash('sha1').update(f.relPath).digest('hex').slice(0, 16)}`;
-    const prev = existing.get(id);
-    existing.delete(id); // seen → not pruned
-    // Visibility is part of the skip key: flipping KEAP_FS_SHARED_UIDS must
-    // propagate to already-mirrored files exactly once (mtime/size alone
-    // would skip them forever).
-    const visibility = SHARED_UIDS.has(f.uid) ? 'shared' : 'private';
-    if (
-      prev &&
-      prev.frontmatter?.size === f.size &&
-      prev.frontmatter?.mtime === f.mtime &&
-      prev.frontmatter?.fmv === FM_VERSION &&
-      (prev.visibility ?? 'private') === visibility
-    ) {
-      result.unchanged++;
-      continue;
-    }
-    const dir = path.dirname(f.relPath);
-    const card = parseCardFrontmatter(bodyOf(f));
-    const body = card.body;
-    // The file owns title/body/frontmatter; curated LINKS survive — union the
-    // previous links (human/curator anchors) with refs found in the body, so a
-    // markdown file's own [[node-id]] refs anchor it, and curation is never
-    // clobbered by the next sync pass.
-    const links = new Map<string, ObjectRef>();
-    for (const r of [...((prev?.links ?? []) as ObjectRef[]), ...extractRefs(body, undefined)]) {
-      links.set(`${r.kind}:${r.ref}`, r);
-    }
-    // Count anchors that do not resolve RIGHT NOW. fs-sync runs on boot and on a
-    // timer, independent of whichever job ingests the taxonomy, so a card can
-    // legitimately land before its node exists — it becomes visible by itself on
-    // the next graph read, because anchors are re-filtered per request. What is
-    // NOT acceptable is that happening quietly.
-    const unresolved = anchorNodeIds([...links.values()]).filter((a) => !getNode(a)).length;
-    if (unresolved) danglingAnchors += unresolved;
-    db.saveObject(f.uid, {
-      id,
-      type: card.type ?? typeOf(f.relPath),
-      title: card.title ?? path.basename(f.relPath),
-      // The folder path is embeddable context ("documents/finance/2026").
-      description: dir === '.' ? undefined : dir,
-      tags: [f.relPath.split('/')[0]],
-      frontmatter: {
-        source: 'fs', path: f.relPath, size: f.size, mtime: f.mtime, fmv: FM_VERSION,
-        ...(card.fm ? { fm: card.fm } : {}),
-      },
-      body,
-      links: [...links.values()],
-      visibility,
-    });
-    result.upserted++;
-    changed = true;
-  }
-  // Prune rules, mirroring the mapping pass (which grew these first).
-  if (result.skipped === -1) {
-    // Cap hit: the found-set is truncated by construction, so every unseen
-    // mirror is unproven, not absent.
-    result.pruneRefused = true;
-    console.warn(
-      `[fs-sync] users pass: walk capped at ${MAX_FILES} files with ${existing.size} unseen mirrored object(s) — refusing to prune`,
-    );
-  } else if (!walkComplete && existing.size > 0) {
-    // A readdir failed mid-walk (EACCES, a dropped sub-mount). The found-set is
-    // truncated PARTIALLY — sibling dirs still listed, so scanned > 0 and the
-    // zero-scan guard below never fires. Pruning here would mass-delete every
-    // mirror under the unreadable subtree AND reap its vectors, recoverable only
-    // by a full re-scan plus a re-embed. Refuse; the mirrors survive until the
-    // subtree reads again.
-    result.pruneRefused = true;
-    console.warn(
-      `[fs-sync] users pass: walk truncated by an unreadable subtree with ${existing.size} unseen mirrored object(s) — refusing to prune`,
-    );
-  } else if (found.length === 0 && existing.size > 0) {
-    // Zero files found while mirrors exist smells like an unmounted volume or a
-    // mid-migration empty dir (the P2 cutover), not a genuine mass delete.
-    result.pruneRefused = true;
-    console.warn(`[fs-sync] 0 files under ${USER_FILES_DIR} but ${existing.size} mirrored objects exist — refusing to prune`);
-  } else {
-    // PER-UID zero-scan guard. The prune set spans every uid, but the guard
-    // above asks only whether the WHOLE pass found nothing — so a uid whose
-    // tree is empty this pass has its mirrors deleted as long as some other uid
-    // contributed a file. That is not hypothetical: a bind-mounted shared tree
-    // (the nOS self-model under KEAP_FS_SHARED_UIDS) exists before its content
-    // does, and a sync landing in that gap would reap the entire corpus and its
-    // embeddings while the global guard stayed silent. Today the live estate is
-    // protected only by the accident that nearly every file belongs to that one
-    // uid; one file in any other tree removes that protection.
-    const foundByUid = new Set(found.map((f) => f.uid));
-    const heldBack = new Map<string, number>();
-    for (const [id, o] of existing) {
-      const uid = o.userId;
-      if (uid && !foundByUid.has(uid)) {
-        heldBack.set(uid, (heldBack.get(uid) ?? 0) + 1);
+  let t = t0;
+  const lap = () => {
+    const now = Date.now();
+    const ms = now - t;
+    t = now;
+    return ms;
+  };
+  try {
+    if (!USER_FILES_DIR || !existsSync(USER_FILES_DIR)) return result;
+
+    const found: UserFoundFile[] = [];
+    // False once any user subtree hits an unreadable dir — see the prune rule below.
+    let walkComplete = true;
+    const dirSink = new Map<string, Map<string, DirAgg>>();
+    for (const rawDir of readdirSync(USER_FILES_DIR)) {
+      if (rawDir.startsWith('.')) continue;
+      const userDir = path.join(USER_FILES_DIR, rawDir); // FS path uses the RAW name
+      const st = lstatSync(userDir, { throwIfNoEntry: false });
+      if (!st?.isDirectory()) continue;
+      // OWNER key is the canonical slug of the folder name — the SAME transform
+      // the identity middleware applies to X-Authentik-Username, so a user's
+      // mirrored files and their DB rows share one owner. Bone already writes
+      // canonical slug folders, so this is a no-op for live trees; it just makes
+      // the match KEAP-enforced rather than Bone-dependent. Skip folders that
+      // canonicalise to empty (e.g. '...').
+      const uid = canonicalUid(rawDir);
+      if (!uid) continue;
+      result.users.push(uid);
+      const uidSink = new Map<string, DirAgg>();
+      dirSink.set(uid, uidSink);
+      // One unreadable users/<uid> must not take down the pass (or boot): its
+      // mirrors are unproven, not absent, so the truncated-walk guard holds them.
+      let tops: string[];
+      try {
+        tops = readdirSync(userDir);
+      } catch (e) {
+        walkComplete = false;
+        result.error ??= `users/${rawDir} unreadable: ${String(e)}`.slice(0, 200);
+        console.warn(`[fs-sync] users/${rawDir} unreadable — skipped this pass:`, String(e));
         continue;
       }
-      db.deleteObject(id);
-      result.removed++;
-      changed = true;
-    }
-    if (heldBack.size) {
-      result.pruneRefused = true;
-      for (const [uid, n] of heldBack) {
-        console.warn(
-          `[fs-sync] uid '${uid}' contributed 0 files this pass but has ${n} mirrored object(s) — ` +
-            `refusing to prune them (empty or not-yet-populated tree, not a mass delete)`,
-        );
+      // Only the knowledge classes sync — agents/ scratch stays out of the corpus.
+      for (const top of tops) {
+        if (!SYNC_DIRS.has(top)) continue;
+        const topDir = path.join(userDir, top);
+        const ts = lstatSync(topDir, { throwIfNoEntry: false });
+        if (ts?.isDirectory() && !walkUser(uid, topDir, top, found, uidSink)) walkComplete = false;
       }
     }
-  }
-  if (changed) markCorpusDirty();
-  if (danglingAnchors) {
-    result.danglingAnchors = danglingAnchors;
-    console.warn(
-      `[fs-sync] ${danglingAnchors} anchor(s) point at taxonomy nodes that do not exist — ` +
-        `those cards render nowhere in the constellation until the nodes are ingested`,
-    );
-  }
+    userDirStats = new Map([...dirSink].map(([uid, m]) => [uid, rollupDirStats(m)]));
+    result.scanned = found.length;
+    if (found.length >= MAX_FILES) result.skipped = -1; // sentinel: tree was capped
+    result.tookMsWalk = lap();
 
-  result.tookMs = Date.now() - t0;
-  lastRun = { at: new Date().toISOString(), result };
+    // Existing fs-sourced objects, keyed by id — the prune set starts as all.
+    // Lean: no bodies, only fs:* ids. ALL uids, not just the ones on disk, so a
+    // vanished users/<uid> still reaches the prune guards below. Not
+    // db.getObjectSyncIndex: the skip key needs visibility, the guards user_id.
+    const existing = new Map<string, { userId: string; visibility: string; links: unknown[]; frontmatter?: Record<string, unknown> }>();
+    const rows = db
+      .getDb()
+      .prepare(`SELECT id, user_id, visibility, links, frontmatter FROM knowledge_objects WHERE id GLOB 'fs:*'`)
+      .all() as Array<{ id: string; user_id: string; visibility: string | null; links: string | null; frontmatter: string | null }>;
+    for (const r of rows) {
+      const frontmatter = r.frontmatter ? JSON.parse(r.frontmatter) : undefined;
+      if (frontmatter?.source !== 'fs') continue;
+      existing.set(r.id, {
+        userId: r.user_id,
+        visibility: r.visibility ?? 'private',
+        links: r.links ? JSON.parse(r.links) : [],
+        frontmatter,
+      });
+    }
+    result.tookMsIndex = lap();
+
+    let danglingAnchors = 0;
+    const toWrite: Array<{ f: UserFoundFile; id: string; visibility: string; prevLinks: unknown[] }> = [];
+    for (const f of found) {
+      // Hashed id (URL-safe for GET /api/objects/:id); the path itself is data.
+      const id = `fs:${f.uid}:${crypto.createHash('sha1').update(f.relPath).digest('hex').slice(0, 16)}`;
+      const prev = existing.get(id);
+      existing.delete(id); // seen → not pruned
+      // Visibility is part of the skip key: flipping KEAP_FS_SHARED_UIDS must
+      // propagate to already-mirrored files exactly once (mtime/size alone
+      // would skip them forever).
+      const visibility = SHARED_UIDS.has(f.uid) ? 'shared' : 'private';
+      if (
+        prev &&
+        prev.frontmatter?.size === f.size &&
+        prev.frontmatter?.mtime === f.mtime &&
+        prev.frontmatter?.fmv === FM_VERSION &&
+        prev.visibility === visibility
+      ) {
+        result.unchanged++;
+        continue;
+      }
+      toWrite.push({ f, id, visibility, prevLinks: prev?.links ?? [] });
+    }
+    // Upserts batched 500/transaction, as the mapping pass does.
+    const writeBatch = db.getDb().transaction((batch: typeof toWrite) => {
+      for (const { f, id, visibility, prevLinks } of batch) {
+        const dir = path.dirname(f.relPath);
+        const card = parseCardFrontmatter(bodyOf(f));
+        const body = card.body;
+        // The file owns title/body/frontmatter; curated LINKS survive — union the
+        // previous links (human/curator anchors) with refs found in the body, so a
+        // markdown file's own [[node-id]] refs anchor it, and curation is never
+        // clobbered by the next sync pass.
+        const links = new Map<string, ObjectRef>();
+        for (const r of [...(prevLinks as ObjectRef[]), ...extractRefs(body, undefined)]) {
+          links.set(`${r.kind}:${r.ref}`, r);
+        }
+        // Count anchors that do not resolve RIGHT NOW. fs-sync runs on boot and on a
+        // timer, independent of whichever job ingests the taxonomy, so a card can
+        // legitimately land before its node exists — it becomes visible by itself on
+        // the next graph read, because anchors are re-filtered per request. What is
+        // NOT acceptable is that happening quietly.
+        const unresolved = anchorNodeIds([...links.values()]).filter((a) => !getNode(a)).length;
+        if (unresolved) danglingAnchors += unresolved;
+        db.saveObject(f.uid, {
+          id,
+          type: card.type ?? typeOf(f.relPath),
+          title: card.title ?? path.basename(f.relPath),
+          // The folder path is embeddable context ("documents/finance/2026").
+          description: dir === '.' ? undefined : dir,
+          tags: [f.relPath.split('/')[0]],
+          frontmatter: {
+            source: 'fs', path: f.relPath, size: f.size, mtime: f.mtime, fmv: FM_VERSION,
+            ...(card.fm ? { fm: card.fm } : {}),
+          },
+          body,
+          links: [...links.values()],
+          visibility,
+        });
+      }
+    });
+    for (let i = 0; i < toWrite.length; i += 500) {
+      const batch = toWrite.slice(i, i + 500);
+      writeBatch(batch);
+      result.upserted += batch.length;
+      changed = true;
+    }
+    result.tookMsUpsert = lap();
+
+    // Prune rules, mirroring the mapping pass (which grew these first).
+    if (result.skipped === -1) {
+      // Cap hit: the found-set is truncated by construction, so every unseen
+      // mirror is unproven, not absent.
+      result.pruneRefused = true;
+      console.warn(
+        `[fs-sync] users pass: walk capped at ${MAX_FILES} files with ${existing.size} unseen mirrored object(s) — refusing to prune`,
+      );
+    } else if (!walkComplete && existing.size > 0) {
+      // A readdir failed mid-walk (EACCES, a dropped sub-mount). The found-set is
+      // truncated PARTIALLY — sibling dirs still listed, so scanned > 0 and the
+      // zero-scan guard below never fires. Pruning here would mass-delete every
+      // mirror under the unreadable subtree AND reap its vectors, recoverable only
+      // by a full re-scan plus a re-embed. Refuse; the mirrors survive until the
+      // subtree reads again.
+      result.pruneRefused = true;
+      console.warn(
+        `[fs-sync] users pass: walk truncated by an unreadable subtree with ${existing.size} unseen mirrored object(s) — refusing to prune`,
+      );
+    } else if (found.length === 0 && existing.size > 0) {
+      // Zero files found while mirrors exist smells like an unmounted volume or a
+      // mid-migration empty dir (the P2 cutover), not a genuine mass delete.
+      result.pruneRefused = true;
+      console.warn(`[fs-sync] 0 files under ${USER_FILES_DIR} but ${existing.size} mirrored objects exist — refusing to prune`);
+    } else {
+      // PER-UID zero-scan guard. The prune set spans every uid, but the guard
+      // above asks only whether the WHOLE pass found nothing — so a uid whose
+      // tree is empty this pass has its mirrors deleted as long as some other uid
+      // contributed a file. That is not hypothetical: a bind-mounted shared tree
+      // (the nOS self-model under KEAP_FS_SHARED_UIDS) exists before its content
+      // does, and a sync landing in that gap would reap the entire corpus and its
+      // embeddings while the global guard stayed silent. Today the live estate is
+      // protected only by the accident that nearly every file belongs to that one
+      // uid; one file in any other tree removes that protection.
+      const foundByUid = new Set(found.map((f) => f.uid));
+      const heldBack = new Map<string, number>();
+      for (const [id, o] of existing) {
+        const uid = o.userId;
+        if (uid && !foundByUid.has(uid)) {
+          heldBack.set(uid, (heldBack.get(uid) ?? 0) + 1);
+          continue;
+        }
+        db.deleteObject(id);
+        result.removed++;
+        changed = true;
+      }
+      if (heldBack.size) {
+        result.pruneRefused = true;
+        for (const [uid, n] of heldBack) {
+          console.warn(
+            `[fs-sync] uid '${uid}' contributed 0 files this pass but has ${n} mirrored object(s) — ` +
+              `refusing to prune them (empty or not-yet-populated tree, not a mass delete)`,
+          );
+        }
+      }
+    }
+    if (danglingAnchors) {
+      result.danglingAnchors = danglingAnchors;
+      console.warn(
+        `[fs-sync] ${danglingAnchors} anchor(s) point at taxonomy nodes that do not exist — ` +
+          `those cards render nowhere in the constellation until the nodes are ingested`,
+      );
+    }
+    result.tookMsPrune = lap();
+  } catch (e) {
+    result.error = String(e).slice(0, 200);
+    console.warn('[fs-sync] users pass failed:', e);
+  } finally {
+    if (changed) markCorpusDirty();
+    result.tookMs = Date.now() - t0;
+    lastRun = { at: new Date().toISOString(), result };
+  }
   return result;
 }
 
@@ -795,10 +851,18 @@ export function syncAllFs(): FsAllSyncResult | null {
  *  even without the per-user tree. */
 export function startFsSync(): void {
   if (!USER_FILES_DIR && listRoots().length === 0) return;
-  const r = syncAllFs();
+  let r: FsAllSyncResult | null = null;
+  try {
+    r = syncAllFs();
+  } catch (e) {
+    console.warn('[fs-sync] boot pass failed:', e); // never take boot down
+  }
   if (r?.users) {
+    const u = r.users;
     console.log(
-      `[fs-sync] ${r.users.scanned} files under ${USER_FILES_DIR} — ${r.users.upserted} upserted, ${r.users.removed} removed, ${r.users.unchanged} unchanged`,
+      `[fs-sync] ${u.scanned} files under ${USER_FILES_DIR} — ${u.upserted} upserted, ${u.removed} removed, ${u.unchanged} unchanged ` +
+        `(walk ${u.tookMsWalk}ms, index ${u.tookMsIndex}ms, upsert ${u.tookMsUpsert}ms, prune ${u.tookMsPrune}ms)` +
+        (u.error ? ` — error: ${u.error}` : ''),
     );
   }
   if (r && r.mappings.length > 0) {
@@ -807,7 +871,13 @@ export function startFsSync(): void {
     console.log(`[fs-sync] ${r.mappings.length} mapping(s) — ${scanned} files scanned, ${upserted} upserted`);
   }
   if (INTERVAL_S > 0) {
-    const t = setInterval(() => syncAllFs(), INTERVAL_S * 1000);
+    const t = setInterval(() => {
+      try {
+        syncAllFs();
+      } catch (e) {
+        console.warn('[fs-sync] interval pass failed:', e);
+      }
+    }, INTERVAL_S * 1000);
     t.unref?.(); // never keep the process alive just to poll
   }
 }
