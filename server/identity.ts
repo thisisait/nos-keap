@@ -160,6 +160,8 @@ function delegatedIdentity(req: Request, res: Response, next: NextFunction) {
 function verifyTxnToken(token: string) {
   try {
     const aud = process.env.KEAP_DELEGATION_AUD;
+    // spiffe://<trust_domain>/organ/bone when the doors render it; unset = the key alone pins the issuer.
+    const iss = process.env.KEAP_DELEGATION_ISS;
     const keys: crypto.JsonWebKey[] = JSON.parse(process.env.KEAP_DELEGATION_JWKS ?? '{}').keys ?? [];
     const parts = token.split('.');
     if (!aud || parts.length !== 3) return null;
@@ -177,6 +179,7 @@ function verifyTxnToken(token: string) {
     if (
       c.nos_deleg !== 1 ||
       typeof c.aud !== 'string' || c.aud !== aud ||
+      (iss && c.iss !== iss) ||
       typeof c.exp !== 'number' || typeof c.iat !== 'number' ||
       now > c.exp + SKEW_S || c.iat > now + SKEW_S || c.exp - c.iat > MAX_LIFE_S ||
       typeof c.sub !== 'string' || !c.sub || slugifyUid(c.sub) !== c.sub ||

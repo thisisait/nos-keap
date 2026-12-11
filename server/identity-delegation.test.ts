@@ -190,4 +190,18 @@ describe('Txn-Token at the human door', () => {
     expect(req.user.id).toBe('mallory');
     expect(req.actor).toBeUndefined();
   });
+
+  it('KEAP_DELEGATION_ISS set: iss must match; unset: iss is not read', () => {
+    const ISS = `spiffe://${fx.trust_domain}/organ/bone`;
+    const other = mint({ iss: `spiffe://${fx.trust_domain}/organ/wing` });
+    expect(call({ 'txn-token': other }).nexted).toBe(true);
+    process.env.KEAP_DELEGATION_ISS = ISS;
+    try {
+      expect(call({ 'txn-token': mint() }).nexted).toBe(true);
+      expect(call({ 'txn-token': other }).statusCode).toBe(401);
+      expect(call({ 'txn-token': mint({ iss: undefined }) }).statusCode).toBe(401);
+    } finally {
+      delete process.env.KEAP_DELEGATION_ISS;
+    }
+  });
 });
