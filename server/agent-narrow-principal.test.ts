@@ -183,6 +183,20 @@ describe('a narrow principal reaches only its grants', () => {
     expect(rowsOf(h.data)).toEqual([]);
     expect(h.data.nextCursor).toBeNull();
   });
+
+  it('a rowRef into a row it cannot read answers like a missing one', async () => {
+    for (const id of ['b1', 'nope']) {
+      const res = await fetch(`${base}/agent/v1/tables/ta/rows`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer narrow-x', 'content-type': 'application/json' },
+        body: JSON.stringify({ note: 'probe', peer: id }),
+      });
+      expect(res.status, id).toBe(400);
+      expect(((await res.json()) as { error?: string }).error, id).toBe(`column 'peer' references tb.${id}, which does not exist`);
+    }
+    // a1 already points at b1: re-sending the value it holds is no probe
+    expect((await call('narrow-x', 'POST', '/agent/v1/tables/ta/rows', { __id: 'a1', note: 'again', peer: 'b1' })).status).toBe(200);
+  });
 });
 
 describe('an estate principal behaves exactly as before', () => {

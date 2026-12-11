@@ -75,7 +75,13 @@ export interface TableStore {
     /** dtt-share-model: stamp = owner principal for a NEW row (immutable
      *  thereafter); patch = authorized visibility/grant changes. The ROUTE
      *  authorizes; the driver only stores. */
-    sharing?: { stamp?: Principal; patch?: RowSharingPatch },
+    sharing?: {
+      stamp?: Principal;
+      patch?: RowSharingPatch;
+      /** A narrow writer's read reach: a NEW rowRef value naming a row this
+       *  refuses answers like a missing row (no existence oracle). */
+      reads?: (tableId: string, sharing: RowSharing | undefined) => boolean;
+    },
     /** mode 'update' / ifMatch, checked against the row as stored at write
      *  time (RowNotFoundError / RowMismatchError). Absent = plain upsert. */
     cond?: RowWriteCondition,
@@ -924,6 +930,8 @@ function assertRowRefTargetsExist(
   d: Database.Database,
   schema: TableSchema,
   values: Record<string, unknown>,
+  reads?: (tableId: string, sharing: RowSharing | undefined) => boolean,
+  before?: Record<string, unknown>,
 ): void {
   for (const [key, target] of rowRefColumns(schema)) {
     const v = values[key];
@@ -940,9 +948,11 @@ function assertRowRefTargetsExist(
       );
     }
     const row = d
-      .prepare('SELECT 1 FROM table_rows WHERE table_id = ? AND row_id = ?')
-      .get(target, v.trim()) as unknown;
-    if (!row) {
+      .prepare('SELECT sharing FROM table_rows WHERE table_id = ? AND row_id = ?')
+      .get(target, v.trim()) as { sharing: string | null } | undefined;
+    // An unchanged value is no probe: the row already holds it.
+    const hidden = row && reads && before?.[key] !== v && !reads(target, row.sharing ? JSON.parse(row.sharing) : undefined);
+    if (!row || hidden) {
       throw new Error(
         `column '${key}' references ${target}.${v.trim()}, which does not exist`,
       );
@@ -1272,7 +1282,7 @@ const libsqlStore: TableStore = {
       // Shape first, then EXISTENCE. validateRowValues lives in the shared
       // contract and has no database, so it can say a rowRef is a string and
       // never that the string names anything.
-      assertRowRefTargetsExist(d, t.schema, merged);
+      assertRowRefTargetsExist(d, t.schema, merged, rowSharing?.reads, existing?.values);
       d.prepare(
         `INSERT INTO table_rows (table_id, row_id, data, updated_by, sharing)
          VALUES (?, ?, ?, ?, ?)

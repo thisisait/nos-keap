@@ -33,7 +33,7 @@ import { normalizeAndSaveCapture, parseEnvelope } from './intake';
 import { syncAllFs, syncMapping, fsSyncStatus, USER_FILES_DIR } from './fs-sync';
 import { scheduleTopicRecluster, clusterTopics } from './topics';
 import { assertRowProjectionAllowed, RowMismatchError, RowNotFoundError, TableExistsError, claimRow, getTable, hasRowGrantFor, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
-import { extractRowSharing, sharedWithSchema, type Principal } from '../shared/contracts/visibility';
+import { extractRowSharing, sharedWithSchema, type Principal, type RowSharing } from '../shared/contracts/visibility';
 import {
   createTableRequestSchema,
   graphMetaSchema,
@@ -1204,9 +1204,17 @@ export function registerAgentRoutes(app: Express) {
     });
     if (refused) return fail(res, ...refused);
     try {
+      const c = narrowOf(req);
+      const reads = c
+        ? (tid: string, sh: RowSharing | undefined) => {
+            const rt = getTable(tid);
+            return !!rt && canReadRowAs(masked(rt), sh, c);
+          }
+        : undefined;
       const row = await storeFor(t.driver).upsertRow(t.id, rowId, data, `agent:${req.agentName}`, {
         stamp: `agent:${req.agentName}` as Principal,
         patch,
+        reads,
       }, cond.data);
       // `__id` for the same reason as the listing above: without it, an agent
       // that has just CREATED a row still cannot ask what points at it.
