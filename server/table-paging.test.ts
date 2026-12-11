@@ -38,7 +38,13 @@ async function call(agent: boolean, method: string, p: string, body?: unknown) {
 
 // One table per door: a row written in the second a walk starts is read twice
 // (at least once, never skipped), so the doors must not share a write.
-const tables: Record<'agent' | 'human' | 'tail', string> = { agent: '', human: '', tail: '' };
+const tables: Record<'agent' | 'human' | 'tail' | 'stableAgent' | 'stableHuman', string> = {
+  agent: '',
+  human: '',
+  tail: '',
+  stableAgent: '',
+  stableHuman: '',
+};
 
 beforeAll(async () => {
   const db = await import('./db');
@@ -63,7 +69,7 @@ beforeAll(async () => {
     .prepare(
       'INSERT INTO table_rows (table_id, row_id, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)',
     );
-  for (const door of ['agent', 'human', 'tail'] as const) {
+  for (const door of ['agent', 'human', 'tail', 'stableAgent', 'stableHuman'] as const) {
     const t = await call(false, 'POST', '/api/tables', { title: `Walk ${door}`, schema, visibility: 'tier-users' });
     const table = (tables[door] = t.data.id as string);
     // r0000 is the OLDEST; explicit updated_at so the order is known.
@@ -146,5 +152,54 @@ describe('a walk survives a write between two pages', () => {
 
   it('a cursor that is not ours is refused, not silently restarted at page 1', async () => {
     expect((await call(true, 'GET', `/agent/v1/tables/${tables.agent}/rows?cursor=250`)).status).toBe(400);
+  });
+});
+
+/**
+ * order=stable: the opt-in walk for tools (review KF4, 2026-12-11). The default
+ * walk is at least once (a row rewritten after it was read comes back), so a
+ * walker that must see each row once asks for an order no write can move.
+ */
+describe('order=stable walks every pre-existing row exactly once', () => {
+  for (const agent of [true, false]) {
+    const door = agent ? `/agent/v1/tables` : `/api/tables`;
+    const table = () => tables[agent ? 'stableAgent' : 'stableHuman'];
+    it(`${agent ? 'agent' : 'human'} door: mid-walk UPDATE of a read and an unread row, and an INSERT`, async () => {
+      const write = (rid: string) => call(false, 'POST', `/api/tables/${table()}/rows`, { id: rid, values: { note: 'w' } });
+      const seen: string[] = [];
+      let p = await call(agent, 'GET', `${door}/${table()}/rows?order=stable&limit=100`);
+      expect(p.status).toBe(200);
+      const first = ids(p.data, agent);
+      seen.push(...first);
+      const unread = ['r0000', 'r0250', 'r0499'].find((r) => !first.includes(r))!;
+      const read = first[0];
+      expect((await write(unread)).status).toBe(200);
+      expect((await write(read)).status).toBe(200);
+      expect((await write('new-row')).status).toBe(200);
+      let pages = 1;
+      while (p.data.nextCursor) {
+        p = await call(agent, 'GET', `${door}/${table()}/rows?order=stable&limit=100&cursor=${encodeURIComponent(String(p.data.nextCursor))}`);
+        expect(p.status).toBe(200);
+        seen.push(...ids(p.data, agent));
+        if (++pages > 20) throw new Error('walk does not end');
+      }
+      const pre = seen.filter((r) => r !== 'new-row');
+      expect(pre, 'a pre-existing row was read twice or skipped').toHaveLength(501);
+      expect(new Set(pre).size).toBe(501);
+      expect(seen.filter((r) => r === 'new-row').length).toBeLessThanOrEqual(1);
+      expect(p.data.nextCursor).toBeNull();
+    });
+  }
+
+  it('order=stable refuses a sort, an unknown order, and a default-walk cursor', async () => {
+    const t = tables.stableAgent;
+    expect((await call(true, 'GET', `/agent/v1/tables/${t}/rows?order=stable&sort_column=note`)).status).toBe(400);
+    expect((await call(true, 'GET', `/agent/v1/tables/${t}/rows?order=newest`)).status).toBe(400);
+    const d = await call(true, 'GET', `/agent/v1/tables/${t}/rows?limit=5`);
+    const c = encodeURIComponent(String(d.data.nextCursor));
+    expect((await call(true, 'GET', `/agent/v1/tables/${t}/rows?order=stable&cursor=${c}`)).status).toBe(400);
+    const s = await call(true, 'GET', `/agent/v1/tables/${t}/rows?order=stable&limit=5`);
+    const sc = encodeURIComponent(String(s.data.nextCursor));
+    expect((await call(true, 'GET', `/agent/v1/tables/${t}/rows?cursor=${sc}`)).status).toBe(400);
   });
 });
