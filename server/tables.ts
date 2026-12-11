@@ -20,6 +20,7 @@
  * other datapoint. The card is derived state: this module owns the sync.
  */
 import crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type Database from 'libsql';
 import * as db from './db';
 import { ensureCorpusFts } from './search';
@@ -41,6 +42,7 @@ import {
   type TableInfo,
   type TableRow,
   type ListRowsQuery,
+  type RowWriteCondition,
   type AggregateQuery,
   type RowFilter,
   type CreateTableRequest,
@@ -73,6 +75,9 @@ export interface TableStore {
      *  thereafter); patch = authorized visibility/grant changes. The ROUTE
      *  authorizes; the driver only stores. */
     sharing?: { stamp?: Principal; patch?: RowSharingPatch },
+    /** mode 'update' / ifMatch, checked against the row as stored at write
+     *  time (RowNotFoundError / RowMismatchError). Absent = plain upsert. */
+    cond?: RowWriteCondition,
   ): Promise<TableRow>;
   deleteRow(id: string, rowId: string, actor: string): Promise<void>;
   /** Bulk delete for one request (hippocampus forget): an erase table pays
@@ -692,6 +697,31 @@ export class RowReferencedError extends Error {
   }
 }
 
+/** mode 'update' named a row that is not there. Answered as 404. */
+export class RowNotFoundError extends Error {
+  constructor() {
+    super('unknown row (mode update never creates)');
+  }
+}
+
+/** ifMatch disagrees with the stored row. Answered as 409. Names the column,
+ *  never the stored value: the caller asked a yes/no question. */
+export class RowMismatchError extends Error {
+  constructor(column: string) {
+    super(`row changed: ifMatch mismatch on column '${column}'`);
+  }
+}
+
+/** The conditional-write check, against the row as the driver read it for this
+ *  write. Expected null = the cell is absent (null deletes a cell on write). */
+export function assertRowCondition(existing: Record<string, unknown> | undefined, cond?: RowWriteCondition): void {
+  if (!cond) return;
+  if (!existing && (cond.mode === 'update' || cond.ifMatch)) throw new RowNotFoundError();
+  for (const [col, want] of Object.entries(cond.ifMatch ?? {})) {
+    if (!isDeepStrictEqual(existing?.[col] ?? null, want ?? null)) throw new RowMismatchError(col);
+  }
+}
+
 /** Keep the edges whose referring column restricts (the contract default). */
 function restricting<T extends { fromTable: string; columnKey: string }>(edges: T[]): T[] {
   return edges.filter((r) => {
@@ -763,6 +793,14 @@ interface TableRowDbRow {
   created_at: number;
   updated_at: number;
   updated_by: string;
+}
+
+/** One row by primary key, synchronous so a write transaction can use it. */
+function readRow(d: Database.Database, id: string, rowId: string): TableRow | undefined {
+  const r = d.prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?').get(id, rowId) as
+    | TableRowDbRow
+    | undefined; // parameterised: no key to guard
+  return r ? mapRow(r) : undefined;
 }
 
 function mapRow(r: TableRowDbRow & { sharing?: string | null }): TableRow {
@@ -1102,14 +1140,10 @@ const libsqlStore: TableStore = {
   },
 
   async getRow(id, rowId) {
-    const r = db
-      .getDb()
-      .prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?')
-      .get(id, rowId) as TableRowDbRow | undefined; // parameterised: no key to guard
-    return r ? mapRow(r) : undefined;
+    return readRow(db.getDb(), id, rowId);
   },
 
-  async upsertRow(id, rowId, values, actor, rowSharing) {
+  async upsertRow(id, rowId, values, actor, rowSharing, cond) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
     // The drivers own the SAFE_ROW_ID invariant now — the agent door's __id
@@ -1117,11 +1151,12 @@ const libsqlStore: TableStore = {
     const rid = rowId ? assertRowId(rowId) : crypto.randomUUID();
     const d = db.getDb();
     const tx = d.transaction(() => {
-      const existing = d
-        .prepare('SELECT data, sharing FROM table_rows WHERE table_id = ? AND row_id = ?')
-        .get(id, rid) as { data: string; sharing: string | null } | undefined;
+      // getRow's own read, inside the write's transaction: the condition is
+      // judged on the row this write merges onto, not on an earlier re-read.
+      const existing = readRow(d, id, rid);
+      assertRowCondition(existing?.values, cond);
       const sharing = mergeRowSharing(
-        existing?.sharing ? (JSON.parse(existing.sharing) as RowSharing) : undefined,
+        existing?.sharing,
         existing ? undefined : { owner: rowSharing?.stamp },
         rowSharing?.patch,
       );
@@ -1130,9 +1165,7 @@ const libsqlStore: TableStore = {
       // trip over required columns it didn't touch. A null value DELETES the
       // cell (the only spread-able "clear" that survives JSON.stringify), so
       // required-column checks see it as truly absent.
-      const merged: Record<string, unknown> = existing
-        ? { ...JSON.parse(existing.data), ...values }
-        : { ...values };
+      const merged: Record<string, unknown> = existing ? { ...existing.values, ...values } : { ...values };
       for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];
       // Trimmed ONCE, here, so the existence check, the mirror and the stored
       // value agree — 'acme ' used to pass the check and mirror as 'acme '.

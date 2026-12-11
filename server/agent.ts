@@ -32,12 +32,13 @@ import { allNodes } from './taxonomy';
 import { normalizeAndSaveCapture, parseEnvelope } from './intake';
 import { syncAllFs, syncMapping, fsSyncStatus, USER_FILES_DIR } from './fs-sync';
 import { scheduleTopicRecluster, clusterTopics } from './topics';
-import { assertRowProjectionAllowed, TableExistsError, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
+import { assertRowProjectionAllowed, RowMismatchError, RowNotFoundError, TableExistsError, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
 import { extractRowSharing, sharedWithSchema, type Principal } from '../shared/contracts/visibility';
 import {
   createTableRequestSchema,
   graphMetaSchema,
   listRowsQuerySchema,
+  rowWriteConditionSchema,
   tableSchemaSchema,
   viewMetaSchema,
   validateViewMeta,
@@ -1086,7 +1087,10 @@ export function registerAgentRoutes(app: Express) {
     // else the row's own `slug`. Without it a slug-less table was write-once:
     // the GET handed back an __id the POST threw away, re-INSERTING on edit.
     // `__id` names the row; it is peeled off, never stored as a column.
-    const { __id: bodyId, ...rawData } = values;
+    const { __id: bodyId, __mode, __if_match, ...rawData } = values;
+    // Conditional write (mode update / ifMatch), peeled like __id. Malformed = 400, never a blind upsert.
+    const cond = rowWriteConditionSchema.safeParse({ mode: __mode, ifMatch: __if_match });
+    if (!cond.success) return fail(res, 400, cond.error.issues[0]?.message ?? 'invalid write condition');
     // Same peel law for the sharing meta keys (phase 1: this door STORES and
     // STAMPS but does not refuse — see visibility.ts phase note).
     const { values: data, patch, error: shareErr } = extractRowSharing(rawData);
@@ -1097,11 +1101,13 @@ export function registerAgentRoutes(app: Express) {
       const row = await storeFor(t.driver).upsertRow(t.id, rowId, data, `agent:${req.agentName}`, {
         stamp: `agent:${req.agentName}` as Principal,
         patch,
-      });
+      }, cond.data);
       // `__id` for the same reason as the listing above: without it, an agent
       // that has just CREATED a row still cannot ask what points at it.
       ok(res, { ...row.values, __id: row.id, ...(row.projectionCapped ? { __projectionCapped: true } : {}) });
     } catch (e) {
+      if (e instanceof RowNotFoundError) return fail(res, 404, e.message);
+      if (e instanceof RowMismatchError) return fail(res, 409, e.message);
       fail(res, 400, e instanceof Error ? e.message : 'row upsert failed');
     }
   });
@@ -2297,7 +2303,7 @@ const OPENAPI_SPEC = {
       },
       post: {
         summary:
-          'Upsert one row. Identity: body __id (PATCH-merge an existing row) else the row slug else a minted UUID; __id is peeled off, never stored as a column. Ids match [A-Za-z0-9_-]{1,128}.',
+          'Upsert one row. Identity: body __id (PATCH-merge an existing row) else the row slug else a minted UUID; __id is peeled off, never stored as a column. Ids match [A-Za-z0-9_-]{1,128}. Optional, also peeled: __mode \'update\' (404 when the row is absent, never creates) and __if_match {column: expected} (409 naming the first column that no longer holds the expected value; null = absent cell).',
         parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
     },

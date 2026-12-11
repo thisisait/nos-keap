@@ -23,6 +23,7 @@ import { AwsClient } from 'aws4fetch';
 import * as db from './db';
 import {
   type TableStore,
+  assertRowCondition,
   assertRowId,
   getTable,
   mapTable,
@@ -282,7 +283,7 @@ export const rustfsStore: TableStore = {
     return r ? { id: rid, ...r } : undefined;
   },
 
-  async upsertRow(id, rowId, values, actor, rowSharing) {
+  async upsertRow(id, rowId, values, actor, rowSharing, cond) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
     await ensureBucket();
@@ -290,6 +291,8 @@ export const rustfsStore: TableStore = {
     // an unchecked `..`/`%` id writes outside this table's key space.
     const rid = rowId ? assertRowId(rowId) : crypto.randomUUID();
     const existing = await readRow(id, rid);
+    // ponytail: read-then-PUT, not atomic; an S3 If-Match on the ETag closes it if rustfs rows matter.
+    assertRowCondition(existing?.values, cond);
     // Same null-deletes-the-cell law as the libsql driver's merge.
     const merged: Record<string, unknown> = existing ? { ...existing.values, ...values } : { ...values };
     for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];

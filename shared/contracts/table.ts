@@ -287,6 +287,22 @@ export const listRowsQuerySchema = z.object({
 });
 export type ListRowsQuery = z.infer<typeof listRowsQuerySchema>;
 
+/**
+ * Conditional row write. Both absent = the plain upsert. mode 'update' refuses
+ * to create (404 when the row is absent); ifMatch refuses (409, first
+ * mismatching column) unless every named cell still holds the expected value,
+ * null meaning "absent". Human door: top-level beside id/values. Agent door:
+ * `__mode` / `__if_match`, peeled like `__id` so no column is shadowed.
+ */
+export const rowWriteConditionSchema = z.object({
+  mode: z.enum(['upsert', 'update']).optional(),
+  ifMatch: z
+    .record(z.string(), z.unknown())
+    .refine((m) => Object.keys(m).length <= 64, 'ifMatch: at most 64 columns')
+    .optional(),
+});
+export type RowWriteCondition = z.infer<typeof rowWriteConditionSchema>;
+
 export const aggregateFnSchema = z.enum(['count', 'sum', 'avg', 'min', 'max']);
 
 /** The OLAP slice: GROUP BY dimensions, aggregate measures. */

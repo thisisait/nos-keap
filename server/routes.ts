@@ -45,6 +45,8 @@ import {
   assertRowId,
   TableExistsError,
   RowReferencedError,
+  RowNotFoundError,
+  RowMismatchError,
   SchemaRowsInvalidError,
 } from './tables';
 import {
@@ -65,6 +67,7 @@ import {
   validateViewMeta,
   listRowsQuerySchema,
   aggregateQuerySchema,
+  rowWriteConditionSchema,
 } from '../shared/contracts/table';
 import { FIELD_CONCEPTS } from '../shared/contracts/field-concepts';
 
@@ -733,6 +736,9 @@ export function registerApiRoutes(app: Express) {
     // Reserved __ meta keys peel off here (the __id law applied to sharing).
     const { values, patch, error } = extractRowSharing(rawValues as Record<string, unknown>);
     if (error) return fail(res, 400, error);
+    // A malformed condition must refuse, never fall through to a blind upsert.
+    const cond = rowWriteConditionSchema.safeParse({ mode: req.body.mode, ifMatch: req.body.ifMatch });
+    if (!cond.success) return fail(res, 400, cond.error.issues[0]?.message ?? 'invalid write condition');
     try {
       const rid = req.body.id ? assertRowId(String(req.body.id)) : undefined;
       const existing = rid ? await rowByld(t, rid) : undefined;
@@ -747,12 +753,18 @@ export function registerApiRoutes(app: Express) {
       }
       ok(
         res,
-        await storeFor(t.driver).upsertRow(t.id, rid, values, req.user.id, {
-          stamp: c.principal,
-          patch,
-        }),
+        await storeFor(t.driver).upsertRow(
+          t.id,
+          rid,
+          values,
+          req.user.id,
+          { stamp: c.principal, patch },
+          cond.data,
+        ),
       );
     } catch (e) {
+      if (e instanceof RowNotFoundError) return fail(res, 404, e.message);
+      if (e instanceof RowMismatchError) return fail(res, 409, e.message);
       fail(res, 400, e instanceof Error ? e.message : 'write failed');
     }
   });
