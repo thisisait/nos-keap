@@ -134,13 +134,25 @@ describe('probe REC: a reconcile may not leave stored rows invalid', () => {
     expect(r.error).toContain('r1');
   });
 
-  it('a row already invalid under the CURRENT schema does not block a no-op reseed', async () => {
-    await seed('legacy', [text('name', true)]);
-    // A row written before 'name' was required: seeded by SQL, the only way in.
+  // Operator ruling 2026-12-11: ANY stored row failing the new schema refuses,
+  // not only errors the new schema adds.
+  const status = (options: string[]) => ({ ...text('status'), kind: 'select', options });
+  it('a row already invalid refuses a reseed that tightens another column', async () => {
+    await seed('legacy', [status(['open', 'done']), text('note')]);
+    await tbl.storeFor('libsql').upsertRow('legacy', 'ok', { status: 'open', note: 'n' }, OWNER);
+    // 'stale' left the options before this check existed: seeded by SQL, the only way in.
     const { getDb } = await import('./db');
     getDb()
       .prepare('INSERT INTO table_rows (table_id, row_id, data, updated_by) VALUES (?, ?, ?, ?)')
-      .run('legacy', 'old', JSON.stringify({}), OWNER);
-    expect((await seed('legacy', [text('name', true)])).status).toBe(200);
+      .run('legacy', 'old', JSON.stringify({ status: 'stale', note: 'n' }), OWNER);
+    const r = await seed('legacy', [status(['open', 'done']), text('note', true)]);
+    expect(r.status).toBe(409);
+    expect(r.error).toMatch(/stored rows would be invalid \(old\)/);
+  });
+
+  it('an unchanged reseed over all-valid rows stays 200', async () => {
+    await seed('clean', [status(['open', 'done']), text('note')]);
+    await tbl.storeFor('libsql').upsertRow('clean', 'c1', { status: 'done', note: 'n' }, OWNER);
+    expect((await seed('clean', [status(['open', 'done']), text('note')])).status).toBe(200);
   });
 });
