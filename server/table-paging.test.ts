@@ -1,0 +1,122 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type http from 'node:http';
+
+/**
+ * A walk over a table's rows sees every row exactly once, even when a row it
+ * has not reached yet is written mid-walk (review KF2, 2026-12-11).
+ *
+ * The libsql store paged with OFFSET over `updated_at DESC`: a write moved the
+ * row to the top, every later row shifted by one, so the walker (nOS erasure)
+ * read one row twice and never read the moved one. Both doors also dropped the
+ * nextCursor key on the last page, so a caller could not tell a paging door
+ * from an old one.
+ */
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'keap-paging-'));
+process.env.KEAP_DATA_DIR = TMP;
+process.env.KEAP_TRUSTED_PROXY = '1';
+process.env.KEAP_AGENT_TOKEN_RW = 'rw-test-token';
+process.env.KEAP_AGENT_TOKEN_RO = 'ro-test-token';
+delete process.env.KEAP_PROXY_SHARED_SECRET;
+
+let server: http.Server;
+let base: string;
+const ALICE = { 'x-authentik-username': 'alice', 'x-authentik-groups': 'nos-users' };
+const AGENT = { authorization: 'Bearer rw-test-token', 'x-keap-agent': 'seeder' };
+
+async function call(agent: boolean, method: string, p: string, body?: unknown) {
+  const res = await fetch(`${base}${p}`, {
+    method,
+    headers: { ...(agent ? AGENT : ALICE), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const json = (await res.json().catch(() => ({}))) as { data?: Record<string, unknown> };
+  return { status: res.status, data: json.data ?? {} };
+}
+
+let table: string;
+
+beforeAll(async () => {
+  const db = await import('./db');
+  await db.initDb();
+  const tbl = await import('./tables');
+  const { default: express } = await import('express');
+  const { registerAgentRoutes } = await import('./agent');
+  const { registerApiRoutes } = await import('./routes');
+  const { identityMiddleware } = await import('./identity');
+  const app = express();
+  app.use(express.json());
+  registerAgentRoutes(app);
+  app.use(identityMiddleware);
+  registerApiRoutes(app);
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', resolve);
+  });
+  base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const schema = { columns: [{ key: 'note', label: 'Note', kind: 'text', role: 'attribute' }] };
+  const t = await call(false, 'POST', '/api/tables', { title: 'Walk', schema, visibility: 'tier-users' });
+  table = t.data.id as string;
+  // r0000 is the OLDEST; explicit updated_at so the order is known.
+  const ins = db
+    .getDb()
+    .prepare(
+      'INSERT INTO table_rows (table_id, row_id, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+  db.getDb().transaction(() => {
+    for (let i = 0; i < 501; i++) {
+      ins.run(table, `r${String(i).padStart(4, '0')}`, JSON.stringify({ note: `n${i}` }), 1000 + i, 1000 + i, 'alice');
+    }
+  })();
+  tbl.refreshRowCount(table);
+});
+
+afterAll(() => {
+  server?.close();
+});
+
+const ids = (d: Record<string, unknown>, agent: boolean) =>
+  (d.rows as Array<Record<string, unknown>>).map((r) => String(agent ? r.__id : r.id));
+
+describe('a walk survives a write between two pages', () => {
+  for (const agent of [true, false]) {
+    const door = agent ? `/agent/v1/tables` : `/api/tables`;
+    it(`${agent ? 'agent' : 'human'} door: every row seen exactly once, last page says nextCursor: null`, async () => {
+      const seen: string[] = [];
+      let p = await call(agent, 'GET', `${door}/${table}/rows?limit=250`);
+      expect(p.status).toBe(200);
+      seen.push(...ids(p.data, agent));
+      // A row from page 2 is written: it moves to the top of updated_at DESC.
+      const victim = agent ? 'r0100' : 'r0101';
+      expect(seen).not.toContain(victim);
+      const w = await call(false, 'POST', `/api/tables/${table}/rows`, { id: victim, values: { note: 'moved' } });
+      expect(w.status).toBe(200);
+      let pages = 1;
+      while (p.data.nextCursor) {
+        p = await call(agent, 'GET', `${door}/${table}/rows?limit=250&cursor=${encodeURIComponent(String(p.data.nextCursor))}`);
+        expect(p.status).toBe(200);
+        seen.push(...ids(p.data, agent));
+        if (++pages > 10) throw new Error('walk does not end');
+      }
+      expect(seen).toContain(victim);
+      expect(new Set(seen).size).toBe(501);
+      expect(seen).toHaveLength(501);
+      expect('nextCursor' in p.data).toBe(true);
+      expect(p.data.nextCursor).toBeNull();
+    });
+  }
+
+  it('a single-page table still answers nextCursor: null on both doors', async () => {
+    const a = await call(true, 'GET', `/agent/v1/tables/${table}/rows?limit=500&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
+    expect(a.data.rows).toHaveLength(1);
+    expect(a.data.nextCursor).toBeNull();
+    const h = await call(false, 'GET', `/api/tables/${table}/rows?limit=5&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
+    expect(h.data.rows).toHaveLength(1);
+    expect(h.data.nextCursor).toBeNull();
+  });
+
+  it('a cursor that is not ours is refused, not silently restarted at page 1', async () => {
+    expect((await call(true, 'GET', `/agent/v1/tables/${table}/rows?cursor=250`)).status).toBe(400);
+  });
+});
