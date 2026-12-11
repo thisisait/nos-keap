@@ -34,7 +34,8 @@ Admin tabs appear only when your account is in the **`nos-admins`** group
 ```bash
 RO=<keap ro token>; RW=<keap rw token>; B=http://127.0.0.1:8091
 
-curl -s $B/agent/v1/health | python3 -m json.tool         # surface: enabled, corpus counts
+curl -s -H "Authorization: Bearer $RO" $B/agent/v1/health | python3 -m json.tool  # surface, corpus counts
+curl -s $B/agent/v1/health                                 # bare: {status, version} only
 curl -s -H "Authorization: Bearer $RO" "$B/agent/v1/taxonomy/search?q=quantum"
 
 # Hybrid RRF search (S4) — one typed ranked list over the whole corpus.
@@ -70,7 +71,7 @@ output**. The log must NOT print `[layout] baked …` on the restart.
 
 ```bash
 # Trigger keap-embed-sync manually (or wait for the 04:45 UTC run), then:
-curl -s $B/agent/v1/health | python3 -c "import json,sys; \
+curl -s -H "Authorization: Bearer $RO" $B/agent/v1/health | python3 -c "import json,sys; \
   print(json.load(sys.stdin)['data']['embeddings'])"
 # expected: total ≥ 791 (790 taxonomy + the smoke object), model nomic-embed-text
 ```
@@ -106,7 +107,7 @@ curl -s $B/agent/v1/health | python3 -c "import json,sys; \
 |---|---|
 | `/api/health` unauth | 200 `{"success":true}` |
 | `/api/me` headerless, `KEAP_TRUSTED_PROXY=1` | 401 |
-| `/agent/v1/health` | `surface: enabled`, `taxonomyNodes: 790` |
+| `/agent/v1/health` with RO bearer (bare: `{status, version}` only) | `surface: enabled`, `taxonomyNodes: 790` |
 | `meta.layoutVersion` | `v1:f99c46a4f3fbc805` (stable across restarts) |
 | Node `01` position | `x=1400, y=0` |
 | RO token POST /agent/v1/objects | 403 `write scope required` |

@@ -51,6 +51,8 @@ declare global {
 
 const TRUSTED_PROXY = process.env.KEAP_TRUSTED_PROXY === '1';
 const ADMIN_GROUPS = new Set(['nos-admins', 'nos-providers']);
+// nos-agent = AGENT_TABLE_OWNER (agent.ts), local = LOCAL_DEV_USER below.
+const RESERVED_UIDS = new Set(['nos-agent', 'local']);
 const LOCAL_DEV_USER: KeapUser = {
   id: 'local',
   username: 'local',
@@ -97,13 +99,19 @@ export function identityMiddleware(req: Request, res: Response, next: NextFuncti
     .map((g) => g.trim())
     .filter(Boolean);
   const email = header(req, 'x-authentik-email');
+  const id = canonicalUid(username, email, header(req, 'x-authentik-uid'));
+  // Owners KEAP writes as itself: a human mapped onto one would own (and
+  // could edit or delete) every agent-made table, or the dev fallback's rows.
+  if (RESERVED_UIDS.has(id)) {
+    return res.status(403).json({ success: false, error: `identity '${id}' is reserved` });
+  }
   req.user = {
     // Canonical slug of the username — the SAME key the fs-mirror derives from
     // the `<uid>/` folder name (server/uid.ts). Authentik's X-Authentik-Uid is
     // random and regenerates on a tenant blank, so it must NOT key rows: a
     // user's mirrored files (owned by their username-folder) would never match
     // their row scope. email local-part / uid are defensive fallbacks only.
-    id: canonicalUid(username, email, header(req, 'x-authentik-uid')),
+    id,
     username,
     email,
     name: header(req, 'x-authentik-name'),

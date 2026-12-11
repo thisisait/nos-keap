@@ -27,7 +27,7 @@
 import crypto from 'node:crypto';
 import * as db from './db';
 import { getNode } from './taxonomy';
-import { extractRefs, anchorNodeIds, nodeText, type ObjectRef } from './objects';
+import { extractRefs, anchorNodeIds, nodeText, isReservedObjectId, type ObjectRef } from './objects';
 import { markCorpusDirty } from './search';
 
 export type Decision = 'approve' | 'reject';
@@ -176,6 +176,7 @@ export function decide(
   const broken = brokenAnchors(draft);
   if (broken.length) throw new Error(`draft anchors vanished from taxonomy: ${broken.join(', ')}`);
   const objectId = draft.id ?? crypto.randomUUID();
+  if (isReservedObjectId(objectId)) throw new Error('table- ids are reserved for tables');
   db.saveObject(p.proposedBy, {
     id: objectId,
     type: draft.type,

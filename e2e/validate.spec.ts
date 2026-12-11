@@ -234,7 +234,7 @@ test.describe('cortex validate', () => {
   });
 
   test('ast.binding pins the three drift axes against the live surfaces', async ({ request }) => {
-    const health = (await (await request.get('/agent/v1/health')).json()).data as {
+    const health = (await (await request.get('/agent/v1/health', { headers: RO })).json()).data as {
       contracts: Record<string, number>;
       database: { id: string } | null;
       ontology: { version: string };
@@ -264,7 +264,7 @@ test.describe('cortex validate', () => {
   test('the health surface declares the cortex contract WITHOUT disturbing selfmodel', async ({
     request,
   }) => {
-    const health = (await (await request.get('/agent/v1/health')).json()).data as {
+    const health = (await (await request.get('/agent/v1/health', { headers: RO })).json()).data as {
       contracts: Record<string, number>;
       ontology: { version: string; verbs: number };
     };
@@ -303,7 +303,7 @@ test.describe('cortex validate', () => {
     request,
   }) => {
     const census = async () => {
-      const data = (await (await request.get('/agent/v1/health')).json()).data as {
+      const data = (await (await request.get('/agent/v1/health', { headers: RO })).json()).data as {
         corpus: Record<string, number>;
         ontology: { verbs: number; toeRelations: number; curatedRelations: number; version: string };
       };

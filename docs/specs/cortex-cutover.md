@@ -91,13 +91,13 @@ not the current distance — it is that nothing else measures it at all.
 unset CORTEX_BACKEND_URL
 
 # is the cutover live, and is the port current?
-curl -s localhost:8787/agent/v1/health | jq .data.cortex
+curl -s -H "Authorization: Bearer $RO" localhost:8787/agent/v1/health | jq .data.cortex
 ```
 
 `CORTEX_PROBE_CACHE_MS` (default 15 000) bounds how often KEAP's health probes
-the organ. `/agent/v1/health` is unauthenticated, so without the cache an
-external monitor's poll rate would set KEAP's request rate against the organ —
-the cache is what stops an unauthenticated endpoint being a request amplifier. A
+the organ. The `cortex` block needs the RO bearer (a bare call answers only
+`{status, version}` and never probes), but an RO holder's poll rate would still
+set KEAP's request rate against the organ — the cache bounds it. A
 non-numeric or negative value falls back to the default rather than disabling it.
 
 ## What this does not do

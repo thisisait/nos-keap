@@ -16,7 +16,7 @@ import type { Express, Request, Response } from 'express';
 import * as db from './db';
 import { generateTaxonomyOptions, getNode, allNodes } from './taxonomy';
 import { listContentServices } from './content-links';
-import { extractRefs } from './objects';
+import { extractRefs, isReservedObjectId } from './objects';
 import { markCorpusDirty } from './search';
 import { runLint, lastLintReport } from './lint';
 import { propose, proposeNode, proposeDescription, proposeBrief, vote, decide, decideBriefBulk, moderationPolicy } from './promotions';
@@ -486,6 +486,7 @@ export function registerApiRoutes(app: Express) {
     const b = req.body ?? {};
     if (!b.type || !b.title) return fail(res, 400, 'type and title required');
     const id = String(b.id ?? crypto.randomUUID());
+    if (isReservedObjectId(id)) return fail(res, 400, 'table- ids are reserved for tables');
     const existing = db.getObject(id);
     if (existing && existing.userId !== req.user.id && !req.user.isAdmin) {
       return fail(res, 403, 'not your object');

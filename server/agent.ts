@@ -23,7 +23,7 @@ import * as db from './db';
 import { getNode, getAncestors, taxonomyNodeCount, nodeLevel, type FlatNode } from './taxonomy';
 import { resolveContentRef, listContentServices } from './content-links';
 import { embedText, pendingEmbeddings, EMBED_MODEL, EMBED_DIM } from './embeddings';
-import { extractRefs } from './objects';
+import { extractRefs, isReservedObjectId } from './objects';
 import { hybridSearch, markCorpusDirty } from './search';
 import { runLint, lastLintReport } from './lint';
 import { BUILD_VERSION } from './build-version';
@@ -152,8 +152,8 @@ function searchNodes(q: string, domain: string | undefined, limit: number) {
 }
 
 export function registerAgentRoutes(app: Express) {
-  // Unauthenticated: liveness alias with corpus stats (container liveness for
-  // the nOS probe is /api/health; this one is for agents/dashboards).
+  // Liveness alias with corpus stats (container liveness for the nOS probe is
+  // /api/health; this one is for agents/dashboards).
   // The handler gained ONE asynchronous input at P-5: the organ probe. The
   // payload is assembled synchronously first and the probe is grafted on after,
   // so a reasoning backend that is down can never be the reason this endpoint
@@ -161,66 +161,73 @@ export function registerAgentRoutes(app: Express) {
   // quiet exactly when it is needed. `.catch` is unreachable by construction
   // (probeOrgan swallows everything) and still answers, because "unreachable by
   // construction" is a claim about today's code, not a guarantee.
-  app.get('/agent/v1/health', (_req, res) => {
-    const stats = db.corpusStats();
-    // Derived once and used twice: as the census field below, and as the left
-    // side of the port-drift comparison in the `cortex` block.
-    const localOntologyVersion = cortexOntologyVersion();
-    const payload = {
-      status: 'OK',
-      // Contract versions this build IMPLEMENTS — not the build version (that
-      // is `version` below, a proxy that moves on every patch). selfmodel: 1 =
-      // the slug-tree canonical contract as pinned by the nOS golden fixture
-      // (429fc44c) and the symmetric gates; the number gained a referent the
-      // day the fixture passed the consumer gate, and changes only when the
-      // shared surface changes incompatibly.
-      // `cortex` is an ADDED key, never a bump of `selfmodel` — that field is
-      // asserted toBe(1) at e2e/selfmodel.spec.ts:35 and compared by the nOS
-      // cross-repo wet gate, so incrementing it to declare an unrelated contract
-      // would break both. `cortex` moves on any incompatible change to the
-      // opcode registry, the AST schema or the error codes.
-      contracts: { selfmodel: 1, cortex: CORTEX_CONTRACT_VERSION },
-      // The version the running code was BUILT from, read out of the image's own
-      // package.json — not the tag someone believes they deployed. Those are two
-      // different facts, and until this field existed the running system could
-      // not tell them apart: an image labelled with one version and built from
-      // another is invisible from the inside, which is how a dead pin survives.
-      version: BUILD_VERSION,
-      surface: TOKEN_RO || TOKEN_RW ? 'enabled' : 'disabled',
-      corpus: { taxonomyNodes: taxonomyNodeCount(), ...stats },
-      embeddings: db.embeddingStats(),
-      // Durability surface. `database.id` changes if and only if the DB file was
-      // recreated, so a monitor that records it turns a silent data-directory
-      // replacement into an alert — the 2026-07-22 reset was invisible from
-      // outside for two days because every count rebuilt itself and nothing
-      // published the one fact that had not.
-      // `ontology.curatedRelations` is the layer with no rebuild path other
-      // than knowledge/ontology: zero here on a system that had edges means the
-      // SoT was never ingested, not that the classifier found nothing.
-      database: db.getDbIdentity(),
-      // `ontology.version` (cortex D4) is a CONTENT HASH of the live operand
-      // vocabulary — the taxonomy tree as `getNode` will actually answer it,
-      // plus the seed/confirmed relation verbs. It is what a validated Cortex
-      // AST is stamped with, and Wing compares it at dispatch to decide whether
-      // a cached AST is still describing the same language. Derived, so unlike a
-      // declared version it cannot go stale; the four counts beside it are a
-      // census and were never a version.
-      ontology: { ...db.ontologyStats(), version: localOntologyVersion },
-    };
-    // WHERE reasoning is answered from (P-5). `ontology.version` above stays the
-    // LOCAL derived hash in both modes — it describes this store's census and
-    // moves with the four counts beside it, and repointing it at the organ would
-    // make one field describe two different databases depending on a variable.
-    // Under organ mode the authoritative binding for a dispatched AST is
-    // `cortex.binding`, and a consumer that gates on it should read the organ
-    // directly rather than through this proxy.
-    cortexBackendHealth(localOntologyVersion)
-      .then((cortex) => ok(res, { ...payload, cortex }))
-      .catch((err) => {
-        console.error('[health] cortex probe failed', err);
-        ok(res, { ...payload, cortex: null });
-      });
-  });
+  // Without a bearer it answers only {status, version} (estate-status reads the
+  // version bare); the census, database id and cortex binding need the RO token.
+  app.get(
+    '/agent/v1/health',
+    (req, res, next) => (req.headers.authorization ? next() : ok(res, { status: 'OK', version: BUILD_VERSION })),
+    agentAuth('ro'),
+    (_req, res) => {
+      const stats = db.corpusStats();
+      // Derived once and used twice: as the census field below, and as the left
+      // side of the port-drift comparison in the `cortex` block.
+      const localOntologyVersion = cortexOntologyVersion();
+      const payload = {
+        status: 'OK',
+        // Contract versions this build IMPLEMENTS — not the build version (that
+        // is `version` below, a proxy that moves on every patch). selfmodel: 1 =
+        // the slug-tree canonical contract as pinned by the nOS golden fixture
+        // (429fc44c) and the symmetric gates; the number gained a referent the
+        // day the fixture passed the consumer gate, and changes only when the
+        // shared surface changes incompatibly.
+        // `cortex` is an ADDED key, never a bump of `selfmodel` — that field is
+        // asserted toBe(1) at e2e/selfmodel.spec.ts:35 and compared by the nOS
+        // cross-repo wet gate, so incrementing it to declare an unrelated contract
+        // would break both. `cortex` moves on any incompatible change to the
+        // opcode registry, the AST schema or the error codes.
+        contracts: { selfmodel: 1, cortex: CORTEX_CONTRACT_VERSION },
+        // The version the running code was BUILT from, read out of the image's own
+        // package.json — not the tag someone believes they deployed. Those are two
+        // different facts, and until this field existed the running system could
+        // not tell them apart: an image labelled with one version and built from
+        // another is invisible from the inside, which is how a dead pin survives.
+        version: BUILD_VERSION,
+        surface: TOKEN_RO || TOKEN_RW ? 'enabled' : 'disabled',
+        corpus: { taxonomyNodes: taxonomyNodeCount(), ...stats },
+        embeddings: db.embeddingStats(),
+        // Durability surface. `database.id` changes if and only if the DB file was
+        // recreated, so a monitor that records it turns a silent data-directory
+        // replacement into an alert — the 2026-07-22 reset was invisible from
+        // outside for two days because every count rebuilt itself and nothing
+        // published the one fact that had not.
+        // `ontology.curatedRelations` is the layer with no rebuild path other
+        // than knowledge/ontology: zero here on a system that had edges means the
+        // SoT was never ingested, not that the classifier found nothing.
+        database: db.getDbIdentity(),
+        // `ontology.version` (cortex D4) is a CONTENT HASH of the live operand
+        // vocabulary — the taxonomy tree as `getNode` will actually answer it,
+        // plus the seed/confirmed relation verbs. It is what a validated Cortex
+        // AST is stamped with, and Wing compares it at dispatch to decide whether
+        // a cached AST is still describing the same language. Derived, so unlike a
+        // declared version it cannot go stale; the four counts beside it are a
+        // census and were never a version.
+        ontology: { ...db.ontologyStats(), version: localOntologyVersion },
+      };
+      // WHERE reasoning is answered from (P-5). `ontology.version` above stays the
+      // LOCAL derived hash in both modes — it describes this store's census and
+      // moves with the four counts beside it, and repointing it at the organ would
+      // make one field describe two different databases depending on a variable.
+      // Under organ mode the authoritative binding for a dispatched AST is
+      // `cortex.binding`, and a consumer that gates on it should read the organ
+      // directly rather than through this proxy.
+      cortexBackendHealth(localOntologyVersion)
+        .then((cortex) => ok(res, { ...payload, cortex }))
+        .catch((err) => {
+          console.error('[health] cortex probe failed', err);
+          ok(res, { ...payload, cortex: null });
+        });
+    },
+  );
 
   // Unauthenticated: self-description (mcpo/Open WebUI consume this).
   app.get('/agent/v1/openapi.json', (_req, res) => res.json(OPENAPI_SPEC));
@@ -1300,6 +1307,7 @@ export function registerAgentRoutes(app: Express) {
     const b = req.body ?? {};
     if (!b.type || !b.title) return fail(res, 400, 'type and title required');
     const id = String(b.id ?? crypto.randomUUID());
+    if (isReservedObjectId(id)) return fail(res, 400, 'table- ids are reserved for tables');
     const existing = db.getObject(id);
     // UPDATE = merge, CREATE = the request. saveObject replaces every column,
     // so a field this handler leaves undefined is a field it just DELETED —
@@ -1773,7 +1781,12 @@ const OPENAPI_SPEC = {
       'Knowledge Explorer and Preserver — agent-facing knowledge surface. Bearer auth (read or read/write service token). Responses use a {success, data|error} envelope and are budgeted to fit AgentKit’s 16 KiB tool-response cap.',
   },
   paths: {
-    '/agent/v1/health': { get: { summary: 'Liveness + corpus stats', security: [] } },
+    '/agent/v1/health': {
+      get: {
+        summary: 'Liveness; corpus stats, database id and cortex binding with the RO bearer',
+        description: 'Without a bearer: {status, version} only. With one: the full body (RO scope).',
+      },
+    },
     '/agent/v1/taxonomy/search': {
       get: {
         summary: 'Full-text search over the knowledge taxonomy',

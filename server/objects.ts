@@ -10,6 +10,12 @@
  * similarity is rendered as a view, never stored as an edge.
  */
 
+/** `table-<id>` (card) and `table-<id>:row-<n>` (row-objects) are written by
+ *  tables.ts only; an object door that accepts one lets a caller squat them. */
+export function isReservedObjectId(id: string): boolean {
+  return id.startsWith('table-');
+}
+
 export interface ObjectRef {
   /** 'node' (taxonomy id), 'object' (another card), 'service' (kiwix:… ref), 'url' */
   kind: 'node' | 'object' | 'service' | 'url';
