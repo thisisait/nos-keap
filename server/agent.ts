@@ -925,7 +925,9 @@ export function registerAgentRoutes(app: Express) {
   };
   /** A narrow row write, mirroring the human door: an unreadable row is
    *  absent, a readable one needs a write grant, sharing changes are
-   *  owner-class, a new row needs table write. null = allowed. */
+   *  owner-class, a new row needs table write. A named id the caller may not
+   *  create answers like an unreadable one (404), so status is no existence
+   *  oracle. null = allowed. */
   const narrowWriteRefusal = async (
     req: Request,
     t: TableInfo,
@@ -946,7 +948,7 @@ export function registerAgentRoutes(app: Express) {
       return [400, e instanceof Error ? e.message : 'invalid row'];
     }
     if (canWriteTableAs(t, c)) return null;
-    return opts.mayCreate === false ? [404, 'unknown row'] : [403, 'no write access to this table'];
+    return opts.mayCreate === false || rowId ? [404, 'unknown row'] : [403, 'no write access to this table'];
   };
 
   // List every table for the agent surface (nOS face Tables sidebar enumeration).
@@ -1288,11 +1290,16 @@ export function registerAgentRoutes(app: Express) {
     if (refused) return fail(res, ...refused);
     const holder = `agent:${req.agentName}`;
     const ttlMs = Number(process.env.KEAP_ROW_CLAIM_TTL_SEC || 900) * 1000;
-    const c = claimRow(t.id, req.params.rowId, holder, Date.now(), ttlMs);
-    if (!c.ok) {
-      return fail(res, 409, `row held by ${c.holder} until ${new Date(c.expiresAt).toISOString()}`);
+    try {
+      const c = claimRow(t.id, req.params.rowId, holder, Date.now(), ttlMs);
+      if (!c.ok) {
+        return fail(res, 409, `row held by ${c.holder} until ${new Date(c.expiresAt).toISOString()}`);
+      }
+      ok(res, { table: t.id, row: req.params.rowId, holder, expiresAt: c.expiresAt });
+    } catch (e) {
+      // async handler: Express 4 never sees a rejection, so answer it here.
+      fail(res, 500, e instanceof Error ? e.message : 'claim failed');
     }
-    ok(res, { table: t.id, row: req.params.rowId, holder, expiresAt: c.expiresAt });
   });
 
   app.post('/agent/v1/tables/:slug/rows/:rowId/release', agentAuth('rw'), async (req, res) => {
@@ -1300,8 +1307,12 @@ export function registerAgentRoutes(app: Express) {
     if (!t) return;
     const refused = await narrowWriteRefusal(req, t, req.params.rowId);
     if (refused) return fail(res, ...refused);
-    const released = releaseRow(t.id, req.params.rowId, `agent:${req.agentName}`);
-    ok(res, { table: t.id, row: req.params.rowId, released });
+    try {
+      const released = releaseRow(t.id, req.params.rowId, `agent:${req.agentName}`);
+      ok(res, { table: t.id, row: req.params.rowId, released });
+    } catch (e) {
+      fail(res, 500, e instanceof Error ? e.message : 'release failed');
+    }
   });
 
   // ── Filesystem sync (server/fs-sync.ts) — the doctrine-tree mirror ─────────

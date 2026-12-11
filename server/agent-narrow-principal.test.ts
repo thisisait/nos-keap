@@ -123,6 +123,15 @@ describe('a narrow principal reaches only its grants', () => {
     expect((await call('narrow-x', 'POST', '/agent/v1/tables/tc/rows', { note: 'no' })).status).toBe(403);
   });
 
+  it('a hidden row and a missing one answer alike (no existence oracle)', async () => {
+    for (const p of ['/rows/c2/claim', '/rows/nope/claim', '/rows/c2/release', '/rows/nope/release']) {
+      expect((await call('narrow-x', 'POST', `/agent/v1/tables/tc${p}`)).status, p).toBe(404);
+    }
+    for (const id of ['c2', 'nope']) {
+      expect((await call('narrow-x', 'POST', '/agent/v1/tables/tc/rows', { __id: id, note: 'x' })).status, id).toBe(404);
+    }
+  });
+
   it('a write grantee may not change a row\'s sharing', async () => {
     const w = await call('narrow-x', 'POST', '/agent/v1/tables/ta/rows', { __id: 'a1', note: 'x', __shared_with: [{ principal: 'agent:y', access: 'write' }] });
     expect(w.status).toBe(403);
