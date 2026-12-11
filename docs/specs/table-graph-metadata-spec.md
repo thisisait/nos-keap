@@ -260,3 +260,57 @@ Released per the standing flow after each stage (or both together if small).
   endpoint; the R3 brain endpoint ingests only the moderated `relations` store
   (D4) — table edges never auto-enter it.
 - i18n en+cs for any new UI string; e2e for every new behaviour.
+
+---
+
+## 8. Row history on delete — `schema.history.onDelete`
+
+Added 2026-12-11. A table declares what a row delete does to that row's
+history. It lives in the table schema (`data_tables.schema_json`), not on the
+card, because a derived card can be rewritten by other paths.
+
+```ts
+schema: { columns: [...], history?: { onDelete: 'keep' | 'erase' } }  // absent = 'keep'
+```
+
+- **`keep`** (default, and absent): unchanged. Every insert/update copy stays
+  in `table_row_history`; the delete appends `op: 'delete', data: NULL`. An
+  accounting journal keeps its lineage.
+- **`erase`**: for personal data. In one `deleteRow` (the human
+  `DELETE /api/tables/:id/rows/:rowId` and hippocampus `/v1/forget` both call
+  it) the row's earlier history copies are deleted and exactly one tombstone
+  stays: `op: 'delete'`, `values: null`, `actor`, `at`. The same call removes:
+  the row's outgoing `table_row_refs`; its projected knowledge object
+  (`graph.mode: 'rows'`); that object's vector, `topic_assignments`,
+  `relations`, `lint_findings` and `recent_activity` rows; and its text in
+  `corpus_fts`, which is rebuilt and `optimize`d at once instead of at the
+  next search. `secure_delete` is on for the call, and the WAL is checkpointed
+  with TRUNCATE.
+
+**Declaring it.** On the agent door `history` is a top-level key beside
+`columns`/`graph`/`view`, and it lands in the schema. On the human door it goes
+inside `schema` (create, or PATCH `schema`). A reconcile treats it as an
+options-only change: no stored value is touched, so it is accepted. If a
+re-declaration leaves it out, the prior value is kept; switching back takes an
+explicit `onDelete: 'keep'`. `rustfs` refuses `erase` at create and at
+reconcile, because a versioned bucket's delete only adds a marker and every
+prior version stays readable.
+
+**What it does not reach** (stated, not built):
+- Rows deleted *before* the flag was set: their history copies stay, and no
+  door reaches them, since a delete of a missing row is a 404.
+- Copies already outside the live DB: backups and DB-file snapshots, earlier
+  exports, and clients that mirrored or cached the row (face, nOS mirrors).
+  KEAP has no export route for `table_row_history`; a copy of the DB file
+  carries the history.
+- The row id is kept in the tombstone and in `table_row_refs` rows that other
+  tables point *at* it. On the agent door a row's `slug` is its id, so pick
+  ids that are not personal data.
+- A WAL frame still held by an open reader until the next checkpoint. Free
+  pages in the filesystem or on the SSD below SQLite.
+- Hippocampus recall packs already handed out stay in memory for their TTL
+  (60 s).
+- Topic cluster labels/terms and centroids are aggregates. They are recomputed
+  at the next topic run, not at the delete.
+- `events` consumers polling the history: on an `erase` table the earlier
+  entries for a deleted row disappear.

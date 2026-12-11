@@ -22,7 +22,7 @@
 import crypto from 'node:crypto';
 import type Database from 'libsql';
 import * as db from './db';
-import { markCorpusDirty } from './search';
+import { ensureCorpusFts, markCorpusDirty } from './search';
 import { extractRefs } from './objects';
 import { rustfsStore } from './tables-rustfs';
 import {
@@ -46,6 +46,7 @@ import {
   type CreateTableRequest,
   type GraphMeta,
   type ViewMeta,
+  historyDriverError,
   validateRowValues,
 } from '../shared/contracts/table';
 import type { Principal, RowSharing, RowSharingPatch } from '../shared/contracts/visibility';
@@ -230,6 +231,13 @@ export function updateTableSchema(
       errors.push(`column ${key} would change kind ${col.kind} → ${n.kind}; stored values would be reinterpreted`);
     }
   }
+  // `history` is an options-only change: it touches no stored value. Absent →
+  // the prior block holds, so a re-seed that omits it cannot silently turn an
+  // erasure policy off; switching back takes an explicit onDelete 'keep'.
+  next = { ...next, history: next.history ?? t.schema.history };
+  if (!next.history) delete next.history; // keep schema_json byte-identical
+  const historyError = historyDriverError(t.driver, next.history);
+  if (historyError) errors.push(historyError);
   if (errors.length) throw new Error(`schema reconcile refused: ${errors.join('; ')}`);
 
   db.getDb()
@@ -990,21 +998,52 @@ const libsqlStore: TableStore = {
           `${blocking[0].fromTable}.${blocking[0].columnKey}`,
       );
     }
-    const tx = d.transaction(() => {
-      d.prepare('DELETE FROM table_rows WHERE table_id = ? AND row_id = ?').run(id, rowId);
-      d.prepare(
-        'INSERT INTO table_row_history (table_id, row_id, op, data, actor) VALUES (?, ?, ?, NULL, ?)',
-      ).run(id, rowId, 'delete', actor);
-      // The deleted row's OWN outgoing edges go with it. Edges pointing AT it
-      // were just proven to be non-restricting, and are left for their owning
-      // rows to clear — deleting another table's mirror rows here would silently
-      // rewrite data this actor may not even be able to read.
-      d.prepare('DELETE FROM table_row_refs WHERE from_table = ? AND from_row = ?').run(id, rowId);
-    });
-    tx();
-    const rowCount = refreshRowCount(id);
-    syncCard({ ...t, rowCount });
-    syncRows({ ...t, rowCount });
+    // history.onDelete 'erase': the row's content leaves every place KEAP
+    // keeps it, and one tombstone (who, when, no data) stays for the audit.
+    // Every delete door (human DELETE, hippocampus forget) lands here.
+    const erase = t.schema.history?.onDelete === 'erase';
+    // Gathered BEFORE syncRows retracts them: an idColumn-keyed object id is
+    // not derivable from rowId alone.
+    const projected = erase
+      ? db
+          .getObjects(t.ownerId, true)
+          .filter((o) => o.id.startsWith(`table-${id}:row-`) && o.frontmatter?.row === rowId)
+          .map((o) => o.id)
+      : [];
+    // secure_delete zeroes freed pages instead of leaving the bytes in the file.
+    const priorSecureDelete = erase ? d.pragma('secure_delete', { simple: true }) : undefined;
+    if (erase) d.pragma('secure_delete = ON');
+    try {
+      const tx = d.transaction(() => {
+        d.prepare('DELETE FROM table_rows WHERE table_id = ? AND row_id = ?').run(id, rowId);
+        if (erase) d.prepare('DELETE FROM table_row_history WHERE table_id = ? AND row_id = ?').run(id, rowId);
+        d.prepare(
+          'INSERT INTO table_row_history (table_id, row_id, op, data, actor) VALUES (?, ?, ?, NULL, ?)',
+        ).run(id, rowId, 'delete', actor);
+        // The deleted row's OWN outgoing edges go with it. Edges pointing AT it
+        // were just proven to be non-restricting, and are left for their owning
+        // rows to clear — deleting another table's mirror rows here would silently
+        // rewrite data this actor may not even be able to read.
+        d.prepare('DELETE FROM table_row_refs WHERE from_table = ? AND from_row = ?').run(id, rowId);
+      });
+      tx();
+      const rowCount = refreshRowCount(id);
+      syncCard({ ...t, rowCount });
+      syncRows({ ...t, rowCount });
+      if (erase) {
+        for (const oid of projected) db.eraseObjectTraces(oid);
+        // Rebuild now, not at the next search, and merge the FTS segments so the
+        // deleted text is not left in an unmerged b-tree.
+        // ponytail: one rebuild per deleted row; batch it if a forget sweep grows large.
+        ensureCorpusFts();
+        d.exec("INSERT INTO corpus_fts(corpus_fts) VALUES('optimize')");
+        // ponytail: TRUNCATE drops the WAL frames holding the old pages; a reader
+        // holding the WAL makes it a no-op until the next checkpoint.
+        d.pragma('wal_checkpoint(TRUNCATE)');
+      }
+    } finally {
+      if (erase) d.pragma(`secure_delete = ${Number(priorSecureDelete) ? 'ON' : 'OFF'}`);
+    }
   },
 
   async rowHistory(id, rowId, limit) {
