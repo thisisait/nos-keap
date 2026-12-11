@@ -186,8 +186,8 @@ export function canWriteTable(t: TableInfo, actor: TableActor): boolean {
  * RECONCILE, NOT REPLACE. The rules exist because rows already hold values:
  *   - a column may be ADDED (rows simply have no value for it yet);
  *   - `label`, `role`, `unit`, `required`, `options` and `concept` may CHANGE,
- *     as long as no stored row gains a validation error from it (a row that
- *     fails validation can never be patched again) — SchemaRowsInvalidError;
+ *     as long as every stored row passes the new schema (a row that fails
+ *     validation can never be patched again) — SchemaRowsInvalidError;
  *   - `kind` may NOT change, and a column may NOT be DROPPED: both would strand
  *     or silently reinterpret data already in `table_rows`. A caller that means
  *     it drops the table.
@@ -274,8 +274,9 @@ export class SchemaRowsInvalidError extends Error {
 
 const INVALID_ROW_IDS_SHOWN = 5;
 
-/** Only errors the NEW schema adds count: a row already invalid under the
- *  current schema must not make every no-op re-seed 409. */
+/** EVERY stored row must pass the new schema, including rows already invalid
+ *  under the current one (operator ruling 2026-12-11): a reconcile surfaces
+ *  them instead of carrying them on. */
 // ponytail: O(rows) scan per reconcile; rustfs rows are not in table_rows, so it passes vacuously there.
 function assertRowsStayValid(t: Omit<TableInfo, 'capabilities'>, next: TableSchema): void {
   const rows = db
@@ -285,11 +286,9 @@ function assertRowsStayValid(t: Omit<TableInfo, 'capabilities'>, next: TableSche
   const bad: string[] = [];
   let first = '';
   for (const r of rows) {
-    const values = JSON.parse(r.data) as Record<string, unknown>;
-    const before = new Set(validateRowValues(t.schema, values));
-    const added = validateRowValues(next, values).filter((e) => !before.has(e));
-    if (!added.length) continue;
-    if (!bad.length) first = added[0];
+    const errors = validateRowValues(next, JSON.parse(r.data) as Record<string, unknown>);
+    if (!errors.length) continue;
+    if (!bad.length) first = errors[0];
     bad.push(r.row_id);
   }
   if (bad.length) throw new SchemaRowsInvalidError(bad.slice(0, INVALID_ROW_IDS_SHOWN), bad.length, first);
