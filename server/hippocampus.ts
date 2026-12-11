@@ -273,8 +273,8 @@ export function registerHippocampusRoutes(app: Express): void {
     if (cascade === 'derived_only') return res.json({ deleted: { events: 0 }, requested: ids.length }); // nothing derived lives here
     const mine = await rowsOf(req.engram!, req.agent!, [{ column: 'scope', op: 'eq', value: scope }]);
     const gone = ids.length ? mine.filter((row) => ids.includes(row.id)) : mine;
-    const store = storeFor(req.engram!.driver);
-    for (const row of gone) await store.deleteRow(req.engram!.id, row.id, `agent:${req.agent}`);
+    // One request, one erase finalize (rebuild, optimize, checkpoint) — not one per row.
+    await storeFor(req.engram!.driver).deleteRows(req.engram!.id, gone.map((row) => row.id), `agent:${req.agent}`);
     res.json({ deleted: { events: gone.length }, requested: ids.length });
   });
 

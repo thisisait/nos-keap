@@ -323,6 +323,10 @@ export const rustfsStore: TableStore = {
     syncCard(bumpRowCount(id, -1));
   },
 
+  async deleteRows(id, rowIds, actor) {
+    for (const rowId of rowIds) await rustfsStore.deleteRow(id, rowId, actor);
+  },
+
   async rowHistory(id, rowId, limit) {
     const key = `tables/${id}/rows/${rowId}.json`;
     const res = await client().fetch(

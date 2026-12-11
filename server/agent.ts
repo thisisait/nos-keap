@@ -1093,7 +1093,7 @@ export function registerAgentRoutes(app: Express) {
       });
       // `__id` for the same reason as the listing above: without it, an agent
       // that has just CREATED a row still cannot ask what points at it.
-      ok(res, { ...row.values, __id: row.id });
+      ok(res, { ...row.values, __id: row.id, ...(row.projectionCapped ? { __projectionCapped: true } : {}) });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'row upsert failed');
     }

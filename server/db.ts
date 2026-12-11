@@ -1029,6 +1029,9 @@ export function canReadObject(
   );
 }
 
+/** Upsert. An edit keeps the stored owner, except under 'table-' (table cards
+ *  and projected rows): those belong to the table owner, so an object squatted
+ *  at such an id before the table wrote it is taken over, not honoured. */
 export function saveObject(
   userId: string,
   o: Omit<KnowledgeObject, 'userId' | 'createdAt' | 'updatedAt'>,
@@ -1038,6 +1041,7 @@ export function saveObject(
       `INSERT INTO knowledge_objects (id, user_id, type, title, description, resource, tags, frontmatter, body, links, visibility, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now'), strftime('%s','now'))
        ON CONFLICT(id) DO UPDATE SET
+         user_id = CASE WHEN substr(excluded.id, 1, 6) = 'table-' THEN excluded.user_id ELSE knowledge_objects.user_id END,
          type = excluded.type,
          title = excluded.title,
          description = excluded.description,

@@ -689,4 +689,7 @@ export interface TableRow {
   updatedBy: string;
   /** Row-level sharing triple; absent = governed entirely by the table. */
   sharing?: RowSharing;
+  /** Upsert response only: the table projects rows and is past
+   *  ROW_OBJECT_CAP, so not every row is in the corpus. */
+  projectionCapped?: true;
 }

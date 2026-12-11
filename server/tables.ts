@@ -22,7 +22,7 @@
 import crypto from 'node:crypto';
 import type Database from 'libsql';
 import * as db from './db';
-import { ensureCorpusFts, markCorpusDirty } from './search';
+import { ensureCorpusFts } from './search';
 import { extractRefs } from './objects';
 import { rustfsStore } from './tables-rustfs';
 import {
@@ -75,6 +75,9 @@ export interface TableStore {
     sharing?: { stamp?: Principal; patch?: RowSharingPatch },
   ): Promise<TableRow>;
   deleteRow(id: string, rowId: string, actor: string): Promise<void>;
+  /** Bulk delete for one request (hippocampus forget): an erase table pays
+   *  one finalize for the batch instead of one per row. */
+  deleteRows(id: string, rowIds: string[], actor: string): Promise<void>;
   rowHistory(id: string, rowId: string, limit: number): Promise<unknown[]>;
   aggregate(id: string, q: AggregateQuery): Promise<Array<Record<string, unknown>>>;
 }
@@ -389,12 +392,14 @@ export function syncCard(
       // Absent (no declared style) → key omitted entirely, so a table that
       // never asked for one stays byte-identical to today's frontmatter.
       ...(viewBlock ? { view: viewBlock } : {}),
+      // Past the cap only the first ROW_OBJECT_CAP rows are in the corpus; the
+      // card says so rather than looking complete.
+      ...(projectionCapped(graphBlock, t.rowCount) ? { projectionCapped: true } : {}),
     },
     body,
     links: extractRefs(body, `keaptable:${t.id}`),
     visibility: t.visibility,
   });
-  markCorpusDirty();
 }
 
 // ── Row sync: each row as its own knowledge_object (S2⁶ Stage 2, D3) ─────────
@@ -449,104 +454,197 @@ function rowBody(t: Omit<TableInfo, 'capabilities'>, values: Record<string, unkn
   return [anchorBody, lines.join('\n')].filter(Boolean).join('\n\n');
 }
 
+/** Rows mode with more rows than the cap: only the first ROW_OBJECT_CAP
+ *  (by creation) are projected. The upsert response and the card say so. */
+function projectionCapped(graph: GraphMeta | undefined, rowCount: number): boolean {
+  return graph?.mode === 'rows' && rowCount > ROW_OBJECT_CAP;
+}
+
+type ProjectionNode = NonNullable<GraphMeta['node']>;
+interface Projection {
+  node: ProjectionNode;
+  cardAnchor?: string;
+}
+
+/** The table's row-projection settings, or undefined when it is not in rows mode. */
+function projectionOf(t: Omit<TableInfo, 'capabilities'>, graph?: GraphMeta): Projection | undefined {
+  const card = db.getObject(`table-${t.id}`);
+  const g = graph ?? (card?.frontmatter?.graph as GraphMeta | undefined);
+  const node = g?.mode === 'rows' ? g.node : undefined;
+  if (!node) return undefined;
+  // Row-anchor fallback: a row without an anchorColumn value inherits the
+  // table CARD's own first node anchor — otherwise projected rows are
+  // anchorless (invisible in orbital view, "unfiled" in the files core).
+  const cardAnchor = ((card?.links ?? []) as ObjectRefLike[]).find((l) => l.kind === 'node')?.ref;
+  return { node, cardAnchor };
+}
+
+/** Everything projected for this table: ids and row ids, no bodies. The range
+ *  `:row-` ..< `:row.` is exactly the prefix and runs on the id index. */
+function projectedObjects(tableId: string): Array<{ id: string; row: string | null }> {
+  return db
+    .getDb()
+    .prepare("SELECT id, json_extract(frontmatter, '$.row') AS row FROM knowledge_objects WHERE id >= ? AND id < ?")
+    .all(`table-${tableId}:row-`, `table-${tableId}:row.`) as Array<{ id: string; row: string | null }>;
+}
+
+function objectIdOf(t: Omit<TableInfo, 'capabilities'>, node: ProjectionNode, r: TableRow): string {
+  return rowObjectId(t.id, r.id, node.idColumn ? r.values[node.idColumn] : undefined);
+}
+
+function saveRowObject(t: Omit<TableInfo, 'capabilities'>, p: Projection, r: TableRow, id: string): void {
+  const { node, cardAnchor } = p;
+  const label = node.labelColumn ? r.values[node.labelColumn] : undefined;
+  const anchorRaw = node.anchorColumn ? r.values[node.anchorColumn] : undefined;
+  // Inherit ONLY when the cell is truly absent (null/undefined/'') — a
+  // non-string cell (JSON number/bool) is a present-but-unusable value, and
+  // inheriting would file rows with distinct anchors under one wrong star.
+  const anchor =
+    typeof anchorRaw === 'string' ? anchorRaw || cardAnchor : anchorRaw == null ? cardAnchor : undefined;
+  const body = rowBody(t, r.values, anchor);
+  const resource = `keaptable:${t.id}#${r.id}`;
+  // The table owner, always: saveObject hands a 'table-' id to whoever saves it.
+  db.saveObject(t.ownerId, {
+    id,
+    type: node.kind || 'record',
+    // A row with an empty label column still gets an object — silently
+    // dropping it would make the corpus disagree with the table, and the
+    // nightly diff would be right to complain.
+    title: label ? String(label) : `${t.title} row ${r.id.slice(0, 8)}`,
+    resource,
+    frontmatter: { table: t.id, row: r.id },
+    body,
+    links: extractRefs(body, resource),
+    // Inherited, never widened: a row can never be more visible than the
+    // table it belongs to.
+    visibility: t.visibility,
+  });
+}
+
 /**
  * Project a table's rows as individual knowledge_objects when its graph block
  * declares `mode: 'rows'`. Idempotent: re-syncing rewrites the current rows and
  * deletes objects for rows that no longer exist, so a delete or a flip back to
  * `mode: 'card'` cleans up after itself instead of leaving orphans in the
- * corpus (which the nightly diff would then report forever).
+ * corpus (which the nightly diff would then report forever). The full pass is
+ * for table-level changes (schema, scope, create); a row write re-projects its
+ * own row only (projectRow).
  */
 export function syncRows(
   t: Omit<TableInfo, 'capabilities'>,
   graph?: GraphMeta,
   rows?: TableRow[],
 ): void {
-  const existingCard = db.getObject(`table-${t.id}`);
-  const graphBlock = graph ?? (existingCard?.frontmatter?.graph as GraphMeta | undefined);
-  const prefix = `table-${t.id}:row-`;
-
-  // Everything we previously materialised for this table.
-  const priorIds = new Set(
-    db
-      .getObjects(t.ownerId, true)
-      .filter((o) => o.id.startsWith(prefix))
-      .map((o) => o.id),
-  );
-
-  const node = graphBlock?.mode === 'rows' ? graphBlock.node : undefined;
-  if (!node) {
-    // Not projecting (or no longer projecting) — retract whatever is there.
-    for (const id of priorIds) db.deleteObject(id);
-    if (priorIds.size) markCorpusDirty();
-    return;
-  }
-
-  const all = rows ?? readAllRows(t.id);
-  // Row-anchor fallback: a row without an anchorColumn value inherits the
-  // table CARD's own first node anchor — otherwise projected rows are
-  // anchorless (invisible in orbital view, "unfiled" in the files core).
-  const cardAnchor = ((existingCard?.links ?? []) as ObjectRefLike[]).find(
-    (l) => l.kind === 'node',
-  )?.ref;
-  const kept = new Set<string>();
-  for (const r of all.slice(0, ROW_OBJECT_CAP)) {
-    // Most-restrictive-wins applied to projection: a row that NARROWED its
-    // visibility below the table's is not materialised into the corpus — the
-    // knowledge graph is broad-visibility, and a narrowed row leaking through
-    // search/embeddings would undo the narrowing. An owner stamp or a grant
-    // is not a narrowing and projects normally.
-    if (r.sharing?.visibility) continue;
-    // Nothing enforces idColumn uniqueness across rows, and two rows mapping
-    // to one object id would silently drop the later row from the corpus (the
-    // exact partially-projected-but-looks-complete state ROW_OBJECT_CAP's
-    // enable-time refusal exists to prevent). On collision the later row falls
-    // back to its r.id-keyed identity — present, just not idColumn-addressed.
-    let id = rowObjectId(t.id, r.id, node.idColumn ? r.values[node.idColumn] : undefined);
-    if (kept.has(id)) id = rowObjectId(t.id, r.id, undefined);
-    const label = node.labelColumn ? r.values[node.labelColumn] : undefined;
-    const anchorRaw = node.anchorColumn ? r.values[node.anchorColumn] : undefined;
-    // Inherit ONLY when the cell is truly absent (null/undefined/'') — a
-    // non-string cell (JSON number/bool) is a present-but-unusable value, and
-    // inheriting would file rows with distinct anchors under one wrong star.
-    const anchor =
-      typeof anchorRaw === 'string'
-        ? anchorRaw || cardAnchor
-        : anchorRaw == null
-          ? cardAnchor
-          : undefined;
-    const body = rowBody(t, r.values, anchor);
-    const resource = `keaptable:${t.id}#${r.id}`;
-    kept.add(id);
-    db.saveObject(t.ownerId, {
-      id,
-      type: node.kind || 'record',
-      // A row with an empty label column still gets an object — silently
-      // dropping it would make the corpus disagree with the table, and the
-      // nightly diff would be right to complain.
-      title: label ? String(label) : `${t.title} row ${r.id.slice(0, 8)}`,
-      resource,
-      frontmatter: { table: t.id, row: r.id },
-      body,
-      links: extractRefs(body, resource),
-      // Inherited, never widened: a row can never be more visible than the
-      // table it belongs to.
-      visibility: t.visibility,
-    });
-  }
-
-  for (const id of priorIds) if (!kept.has(id)) db.deleteObject(id);
-  markCorpusDirty();
+  const prior = projectedObjects(t.id);
+  const p = projectionOf(t, graph);
+  const d = db.getDb();
+  d.transaction(() => {
+    const kept = new Set<string>();
+    // Not projecting (or no longer projecting) → kept stays empty and
+    // whatever is there is retracted.
+    if (p) {
+      for (const r of (rows ?? readProjectedRows(t.id)).slice(0, ROW_OBJECT_CAP)) {
+        // Most-restrictive-wins applied to projection: a row that NARROWED its
+        // visibility below the table's is not materialised into the corpus — the
+        // knowledge graph is broad-visibility, and a narrowed row leaking through
+        // search/embeddings would undo the narrowing. An owner stamp or a grant
+        // is not a narrowing and projects normally.
+        if (r.sharing?.visibility) continue;
+        // Nothing enforces idColumn uniqueness across rows, and two rows mapping
+        // to one object id would silently drop the later row from the corpus. On
+        // collision the later row falls back to its r.id-keyed identity —
+        // present, just not idColumn-addressed.
+        let id = objectIdOf(t, p.node, r);
+        if (kept.has(id)) id = rowObjectId(t.id, r.id, undefined);
+        kept.add(id);
+        saveRowObject(t, p, r, id);
+      }
+    }
+    for (const { id } of prior) if (!kept.has(id)) db.deleteObject(id);
+  })();
 }
 
-/** Every row of a table, unpaged — only ever called for projection, which is
- *  bounded by ROW_OBJECT_CAP at enable time. */
-function readAllRows(tableId: string): TableRow[] {
+/**
+ * Re-project ONE row — the full pass's answer for that row, at one row's cost.
+ * Returns the object ids it retracted (an erase must reach their traces).
+ * Runs inside the caller's transaction; opens none of its own.
+ */
+function projectRow(t: Omit<TableInfo, 'capabilities'>, p: Projection, rowId: string): string[] {
+  const d = db.getDb();
+  const prior = projectedObjects(t.id)
+    .filter((o) => o.row === rowId)
+    .map((o) => o.id);
+  const raw = d.prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?').get(t.id, rowId) as
+    | TableRowDbRow
+    | undefined;
+  const r = raw ? mapRow(raw) : undefined;
+  let id: string | undefined;
+  if (r && !r.sharing?.visibility && inProjectionWindow(t, rowId)) {
+    id = objectIdOf(t, p.node, r);
+    // The idColumn collision rule of the full pass: the id stays with the row
+    // that already holds it, if that row really maps there.
+    const holder = db.getObject(id)?.frontmatter?.row;
+    if (typeof holder === 'string' && holder !== r.id) {
+      const other = d.prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?').get(t.id, holder) as
+        | TableRowDbRow
+        | undefined;
+      if (other && objectIdOf(t, p.node, mapRow(other)) === id) id = rowObjectId(t.id, r.id, undefined);
+    }
+    saveRowObject(t, p, r, id);
+  }
+  const gone = prior.filter((o) => o !== id);
+  for (const o of gone) db.deleteObject(o);
+  return gone;
+}
+
+/** Below the cap every row is in; past it, the first ROW_OBJECT_CAP by creation. */
+function inProjectionWindow(t: Omit<TableInfo, 'capabilities'>, rowId: string): boolean {
+  if (t.rowCount <= ROW_OBJECT_CAP) return true;
+  return windowRowIds(t.id).includes(rowId);
+}
+
+function windowRowIds(tableId: string): string[] {
   return (
     db
       .getDb()
-      .prepare('SELECT * FROM table_rows WHERE table_id = ? ORDER BY created_at')
-      .all(tableId) as TableRowDbRow[]
+      .prepare('SELECT row_id FROM table_rows WHERE table_id = ? ORDER BY created_at, rowid LIMIT ?')
+      .all(tableId, ROW_OBJECT_CAP) as Array<{ row_id: string }>
+  ).map((r) => r.row_id);
+}
+
+/** The rows the projection covers: the first ROW_OBJECT_CAP by creation. */
+function readProjectedRows(tableId: string): TableRow[] {
+  return (
+    db
+      .getDb()
+      .prepare('SELECT * FROM table_rows WHERE table_id = ? ORDER BY created_at, rowid LIMIT ?')
+      .all(tableId, ROW_OBJECT_CAP) as TableRowDbRow[]
   ).map(mapRow);
+}
+
+/**
+ * history.onDelete 'erase': secure_delete zeroes freed pages while `fn` runs,
+ * then ONE finalize per request — FTS rebuild + segment merge so the deleted
+ * text is not left in an unmerged b-tree, and a WAL truncate.
+ */
+function withErase(erase: boolean, fn: () => void): void {
+  if (!erase) return fn();
+  const d = db.getDb();
+  const prior = d.pragma('secure_delete', { simple: true });
+  d.pragma('secure_delete = ON');
+  try {
+    fn();
+  } finally {
+    try {
+      ensureCorpusFts();
+      d.exec("INSERT INTO corpus_fts(corpus_fts) VALUES('optimize')");
+      // ponytail: TRUNCATE drops the WAL frames holding the old pages; a reader
+      // holding the WAL makes it a no-op until the next checkpoint.
+      d.pragma('wal_checkpoint(TRUNCATE)');
+    } finally {
+      d.pragma(`secure_delete = ${Number(prior) ? 'ON' : 'OFF'}`);
+    }
+  }
 }
 
 /** A create named an id that is already taken. The route decides who may
@@ -895,18 +993,25 @@ const libsqlStore: TableStore = {
 
   async dropTable(id) {
     const d = db.getDb();
-    const tx = d.transaction(() => {
-      d.prepare('DELETE FROM table_rows WHERE table_id = ?').run(id);
-      d.prepare('DELETE FROM table_row_history WHERE table_id = ?').run(id);
-      // Both directions: the table's outgoing edges AND the edges other tables
-      // aimed at it. Leaving the incoming half would keep onDelete refusing
-      // deletes on behalf of rows that no longer exist.
-      d.prepare('DELETE FROM table_row_refs WHERE from_table = ? OR to_table = ?').run(id, id);
-      d.prepare('DELETE FROM data_tables WHERE id = ?').run(id);
-    });
-    tx();
-    db.deleteObject(`table-${id}`);
-    markCorpusDirty();
+    const erase = getTable(id)?.schema.history?.onDelete === 'erase';
+    withErase(erase, () =>
+      d.transaction(() => {
+        d.prepare('DELETE FROM table_rows WHERE table_id = ?').run(id);
+        d.prepare('DELETE FROM table_row_history WHERE table_id = ?').run(id);
+        // Both directions: the table's outgoing edges AND the edges other tables
+        // aimed at it. Leaving the incoming half would keep onDelete refusing
+        // deletes on behalf of rows that no longer exist.
+        d.prepare('DELETE FROM table_row_refs WHERE from_table = ? OR to_table = ?').run(id, id);
+        d.prepare('DELETE FROM data_tables WHERE id = ?').run(id);
+        // The projected rows go with the card — a drop used to leave them in
+        // search and the graph with no table behind them.
+        for (const { id: oid } of projectedObjects(id)) {
+          db.deleteObject(oid);
+          if (erase) db.eraseObjectTraces(oid);
+        }
+        db.deleteObject(`table-${id}`);
+      })(),
+    );
   },
 
   async listRows(id, q) {
@@ -990,80 +1095,75 @@ const libsqlStore: TableStore = {
       syncRowRefs(d, id, rid, t.schema, merged);
     });
     tx();
-    const rowCount = refreshRowCount(id);
-    syncCard({ ...t, rowCount });
-    syncRows({ ...t, rowCount });
+    const next = { ...t, rowCount: refreshRowCount(id) };
+    syncCard(next);
+    const p = projectionOf(next);
+    if (p) d.transaction(() => projectRow(next, p, rid))();
     const saved = d
       .prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?')
       .get(id, rid) as TableRowDbRow;
-    return mapRow(saved);
+    return { ...mapRow(saved), ...(p && next.rowCount > ROW_OBJECT_CAP ? { projectionCapped: true } : {}) };
   },
 
   async deleteRow(id, rowId, actor) {
+    return libsqlStore.deleteRows(id, [rowId], actor);
+  },
+
+  async deleteRows(id, rowIds, actor) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
     const d = db.getDb();
-    // onDelete enforcement. 'restrict' is the contract default, so this refuses
-    // by default rather than silently orphaning an invoice line. The message
-    // names ONE referrer, not all of them: an actor allowed to delete this row
-    // is not thereby allowed to enumerate every table that points at it.
-    const blocking = referencesTo(id, rowId).filter((r) => {
-      const from = getTable(r.fromTable);
-      const col = from?.schema.columns.find((c) => c.key === r.columnKey);
-      return (col?.onDelete ?? 'restrict') === 'restrict';
-    });
-    if (blocking.length) {
-      throw new Error(
-        `row is referenced by ${blocking.length} row(s), first: ` +
-          `${blocking[0].fromTable}.${blocking[0].columnKey}`,
-      );
+    // onDelete enforcement, for the whole batch BEFORE any row goes, so a
+    // refusal leaves nothing half-deleted. 'restrict' is the contract default,
+    // so this refuses by default rather than silently orphaning an invoice
+    // line. The message names ONE referrer, not all of them: an actor allowed
+    // to delete this row is not thereby allowed to enumerate every table that
+    // points at it.
+    for (const rowId of rowIds) {
+      const blocking = referencesTo(id, rowId).filter((r) => {
+        const from = getTable(r.fromTable);
+        const col = from?.schema.columns.find((c) => c.key === r.columnKey);
+        return (col?.onDelete ?? 'restrict') === 'restrict';
+      });
+      if (blocking.length) {
+        throw new Error(
+          `row is referenced by ${blocking.length} row(s), first: ` +
+            `${blocking[0].fromTable}.${blocking[0].columnKey}`,
+        );
+      }
     }
     // history.onDelete 'erase': the row's content leaves every place KEAP
     // keeps it, and one tombstone (who, when, no data) stays for the audit.
     // Every delete door (human DELETE, hippocampus forget) lands here.
     const erase = t.schema.history?.onDelete === 'erase';
-    // Gathered BEFORE syncRows retracts them: an idColumn-keyed object id is
-    // not derivable from rowId alone.
-    const projected = erase
-      ? db
-          .getObjects(t.ownerId, true)
-          .filter((o) => o.id.startsWith(`table-${id}:row-`) && o.frontmatter?.row === rowId)
-          .map((o) => o.id)
-      : [];
-    // secure_delete zeroes freed pages instead of leaving the bytes in the file.
-    const priorSecureDelete = erase ? d.pragma('secure_delete', { simple: true }) : undefined;
-    if (erase) d.pragma('secure_delete = ON');
-    try {
-      const tx = d.transaction(() => {
-        d.prepare('DELETE FROM table_rows WHERE table_id = ? AND row_id = ?').run(id, rowId);
-        if (erase) d.prepare('DELETE FROM table_row_history WHERE table_id = ? AND row_id = ?').run(id, rowId);
-        d.prepare(
-          'INSERT INTO table_row_history (table_id, row_id, op, data, actor) VALUES (?, ?, ?, NULL, ?)',
-        ).run(id, rowId, 'delete', actor);
-        // The deleted row's OWN outgoing edges go with it. Edges pointing AT it
-        // were just proven to be non-restricting, and are left for their owning
-        // rows to clear — deleting another table's mirror rows here would silently
-        // rewrite data this actor may not even be able to read.
-        d.prepare('DELETE FROM table_row_refs WHERE from_table = ? AND from_row = ?').run(id, rowId);
-      });
-      tx();
-      const rowCount = refreshRowCount(id);
-      syncCard({ ...t, rowCount });
-      syncRows({ ...t, rowCount });
-      if (erase) {
-        for (const oid of projected) db.eraseObjectTraces(oid);
-        // Rebuild now, not at the next search, and merge the FTS segments so the
-        // deleted text is not left in an unmerged b-tree.
-        // ponytail: one rebuild per deleted row; batch it if a forget sweep grows large.
-        ensureCorpusFts();
-        d.exec("INSERT INTO corpus_fts(corpus_fts) VALUES('optimize')");
-        // ponytail: TRUNCATE drops the WAL frames holding the old pages; a reader
-        // holding the WAL makes it a no-op until the next checkpoint.
-        d.pragma('wal_checkpoint(TRUNCATE)');
+    const p = projectionOf(t);
+    withErase(erase, () => {
+      for (const rowId of rowIds) {
+        d.transaction(() => {
+          d.prepare('DELETE FROM table_rows WHERE table_id = ? AND row_id = ?').run(id, rowId);
+          if (erase) d.prepare('DELETE FROM table_row_history WHERE table_id = ? AND row_id = ?').run(id, rowId);
+          d.prepare(
+            'INSERT INTO table_row_history (table_id, row_id, op, data, actor) VALUES (?, ?, ?, NULL, ?)',
+          ).run(id, rowId, 'delete', actor);
+          // The deleted row's OWN outgoing edges go with it. Edges pointing AT it
+          // were just proven to be non-restricting, and are left for their owning
+          // rows to clear — deleting another table's mirror rows here would silently
+          // rewrite data this actor may not even be able to read.
+          d.prepare('DELETE FROM table_row_refs WHERE from_table = ? AND from_row = ?').run(id, rowId);
+          const retracted = p ? projectRow(t, p, rowId) : [];
+          if (erase) for (const oid of retracted) db.eraseObjectTraces(oid);
+        })();
       }
-    } finally {
-      if (erase) d.pragma(`secure_delete = ${Number(priorSecureDelete) ? 'ON' : 'OFF'}`);
-    }
+      const next = { ...t, rowCount: refreshRowCount(id) };
+      syncCard(next);
+      // Past the cap, deletes slide later rows into the projection window.
+      if (p && t.rowCount > ROW_OBJECT_CAP) {
+        const have = new Set(projectedObjects(id).map((o) => o.row));
+        d.transaction(() => {
+          for (const rid of windowRowIds(id)) if (!have.has(rid)) projectRow(next, p, rid);
+        })();
+      }
+    });
   },
 
   async rowHistory(id, rowId, limit) {
