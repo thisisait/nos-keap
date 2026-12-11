@@ -2273,7 +2273,7 @@ const OPENAPI_SPEC = {
       get: { summary: 'List data tables (id, slug, title, driver, schema, row_count)' },
       post: {
         summary:
-          'Create a table, or RECONCILE an existing one by slug (idempotent seed; 409 on a destructive schema change — dropped column / kind change). sharedWith principals: user:<uid> | agent:<name> | group:<authentik-group>',
+          'Create a table, or RECONCILE an existing one by slug (idempotent seed; 409 on a destructive schema change — dropped column / kind change / stored rows would be invalid). sharedWith principals: user:<uid> | agent:<name> | group:<authentik-group>',
       },
     },
     '/agent/v1/tables/{slug}/sharing': {

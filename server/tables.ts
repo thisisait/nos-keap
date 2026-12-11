@@ -181,9 +181,9 @@ export function canWriteTable(t: TableInfo, actor: TableActor): boolean {
  *
  * RECONCILE, NOT REPLACE. The rules exist because rows already hold values:
  *   - a column may be ADDED (rows simply have no value for it yet);
- *   - `label`, `role`, `unit`, `required`, `options` and `concept` may CHANGE —
- *     none of them invalidates a stored value, and declaring meaning onto an
- *     existing column is the whole point of the exercise;
+ *   - `label`, `role`, `unit`, `required`, `options` and `concept` may CHANGE,
+ *     as long as no stored row gains a validation error from it (a row that
+ *     fails validation can never be patched again) — SchemaRowsInvalidError;
  *   - `kind` may NOT change, and a column may NOT be DROPPED: both would strand
  *     or silently reinterpret data already in `table_rows`. A caller that means
  *     it drops the table.
