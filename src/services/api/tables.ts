@@ -37,7 +37,7 @@ export const tablesApi = {
     if (opts.cursor) p.set('cursor', opts.cursor);
     if (opts.limit) p.set('limit', String(opts.limit));
     const qs = p.toString();
-    return apiFetch<{ rows: TableRow[]; nextCursor?: string }>(
+    return apiFetch<{ rows: TableRow[]; nextCursor: string | null }>(
       `/api/tables/${encodeURIComponent(id)}/rows${qs ? `?${qs}` : ''}`,
     );
   },

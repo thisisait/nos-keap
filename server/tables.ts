@@ -786,6 +786,32 @@ export function filterClause(schema: TableSchema, filters: RowFilter[]): { sql: 
   return { sql: parts.length ? `AND ${parts.join(' AND ')}` : '', params };
 }
 
+/**
+ * The libsql list cursor, opaque to callers (base64url JSON). `o` = OFFSET of a
+ * sorted listing; otherwise the keyset of the last row read: `a` snapshot
+ * second, `k`/`i` its (updated_at, row_id), `t` 1 once the walk is in the tail.
+ */
+type KeysetCursor = { a: number; k: number; i: string; t: 0 | 1 };
+type ListCursor = { o: number } | KeysetCursor;
+const encodeCursor = (c: ListCursor) => Buffer.from(JSON.stringify(c)).toString('base64url');
+const badCursor = (): never => {
+  throw new Error('invalid cursor');
+};
+function decodeCursor(s: string): ListCursor {
+  let c: Record<string, unknown> = {};
+  try {
+    c = JSON.parse(Buffer.from(s, 'base64url').toString('utf8'));
+  } catch {
+    badCursor();
+  }
+  const int = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
+  if (c && typeof c === 'object' && int(c.o)) return { o: c.o as number };
+  if (c && typeof c === 'object' && int(c.a) && int(c.k) && typeof c.i === 'string' && (c.t === 0 || c.t === 1)) {
+    return { a: c.a as number, k: c.k as number, i: c.i, t: c.t };
+  }
+  return badCursor();
+}
+
 /** Raw table_rows row — snake_case DB columns before mapping. */
 interface TableRowDbRow {
   row_id: string;
@@ -1121,21 +1147,54 @@ const libsqlStore: TableStore = {
     if (!t) throw new Error('unknown table');
     const { sql, params } = filterClause(t.schema, q.filter);
     const keys = new Set(t.schema.columns.map((c) => c.key));
-    let order = 'ORDER BY updated_at DESC, row_id';
+    const cur = q.cursor ? decodeCursor(q.cursor) : undefined;
+    const d = db.getDb();
     if (q.sort) {
       if (!keys.has(q.sort.column)) throw new Error(`unknown sort column: ${q.sort.column}`);
-      order = `ORDER BY json_extract(data, '$.${q.sort.column}') ${q.sort.dir === 'desc' ? 'DESC' : 'ASC'}, row_id`;
+      // ponytail: a sorted listing still pages by OFFSET, so a write that moves
+      // a row across the sort column mid-walk can skip it. Walkers use no sort.
+      const offset = cur ? ('o' in cur ? cur.o : badCursor()) : 0;
+      const order = `ORDER BY json_extract(data, '$.${q.sort.column}') ${q.sort.dir === 'desc' ? 'DESC' : 'ASC'}, row_id`;
+      const rows = d
+        .prepare(`SELECT * FROM table_rows WHERE table_id = ? ${sql} ${order} LIMIT ? OFFSET ?`)
+        .all(id, ...params, q.limit + 1, offset) as TableRowDbRow[];
+      const page = rows.slice(0, q.limit).map(mapRow);
+      expandRowRefs(t.schema, page, q.expand ?? []);
+      return { rows: page, nextCursor: rows.length > q.limit ? encodeCursor({ o: offset + q.limit }) : undefined };
     }
-    const offset = q.cursor ? Number(q.cursor) || 0 : 0;
-    const rows = db
-      .getDb()
-      .prepare(`SELECT * FROM table_rows WHERE table_id = ? ${sql} ${order} LIMIT ? OFFSET ?`)
-      .all(id, ...params, q.limit + 1, offset) as TableRowDbRow[];
-    const page = rows.slice(0, q.limit).map(mapRow);
-    expandRowRefs(t.schema, page, q.expand ?? []);
+    // Keyset walk, newest first, over rows last written at or before `a` (page
+    // 1's second); then a tail, oldest first, of every row written since. A row
+    // rewritten mid-walk leaves the unread part for the tail, so it is never
+    // skipped; one rewritten after it was read comes back again in the tail.
+    const now = Math.floor(Date.now() / 1000);
+    let st: KeysetCursor = cur ? ('a' in cur ? cur : badCursor()) : { a: now, k: now, i: '', t: 0 };
+    const step = (s: KeysetCursor) =>
+      d
+        .prepare(
+          `SELECT * FROM table_rows WHERE table_id = ? ${sql}
+           AND (updated_at ${s.t ? '>' : '<'} ? OR (updated_at = ? AND row_id > ?))
+           ORDER BY updated_at ${s.t ? 'ASC' : 'DESC'}, row_id LIMIT ?`,
+        )
+        .all(id, ...params, s.k, s.k, s.i, q.limit + 1) as TableRowDbRow[];
+    let rows = step(st);
+    let head = st.t ? 0 : rows.length; // rows[0..head) came from the snapshot part
+    if (!st.t && rows.length <= q.limit) {
+      // Same response: a row in both parts (written in second `a`) shows once.
+      st = { a: st.a, k: st.a, i: '', t: 1 };
+      const have = new Set(rows.map((r) => r.row_id));
+      rows = rows.concat(step(st).filter((r) => !have.has(r.row_id)));
+      head = have.size;
+    }
+    const page = rows.slice(0, q.limit);
+    const last = page[page.length - 1];
+    const out = page.map(mapRow);
+    expandRowRefs(t.schema, out, q.expand ?? []);
     return {
-      rows: page,
-      nextCursor: rows.length > q.limit ? String(offset + q.limit) : undefined,
+      rows: out,
+      nextCursor:
+        rows.length > q.limit
+          ? encodeCursor({ a: st.a, k: last.updated_at, i: last.row_id, t: page.length > head ? 1 : 0 })
+          : undefined,
     };
   },
 

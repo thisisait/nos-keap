@@ -36,7 +36,9 @@ async function call(agent: boolean, method: string, p: string, body?: unknown) {
   return { status: res.status, data: json.data ?? {} };
 }
 
-let table: string;
+// One table per door: a row written in the second a walk starts is read twice
+// (at least once, never skipped), so the doors must not share a write.
+const tables: Record<'agent' | 'human', string> = { agent: '', human: '' };
 
 beforeAll(async () => {
   const db = await import('./db');
@@ -56,20 +58,22 @@ beforeAll(async () => {
   });
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const schema = { columns: [{ key: 'note', label: 'Note', kind: 'text', role: 'attribute' }] };
-  const t = await call(false, 'POST', '/api/tables', { title: 'Walk', schema, visibility: 'tier-users' });
-  table = t.data.id as string;
-  // r0000 is the OLDEST; explicit updated_at so the order is known.
   const ins = db
     .getDb()
     .prepare(
       'INSERT INTO table_rows (table_id, row_id, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)',
     );
-  db.getDb().transaction(() => {
-    for (let i = 0; i < 501; i++) {
-      ins.run(table, `r${String(i).padStart(4, '0')}`, JSON.stringify({ note: `n${i}` }), 1000 + i, 1000 + i, 'alice');
-    }
-  })();
-  tbl.refreshRowCount(table);
+  for (const door of ['agent', 'human'] as const) {
+    const t = await call(false, 'POST', '/api/tables', { title: `Walk ${door}`, schema, visibility: 'tier-users' });
+    const table = (tables[door] = t.data.id as string);
+    // r0000 is the OLDEST; explicit updated_at so the order is known.
+    db.getDb().transaction(() => {
+      for (let i = 0; i < 501; i++) {
+        ins.run(table, `r${String(i).padStart(4, '0')}`, JSON.stringify({ note: `n${i}` }), 1000 + i, 1000 + i, 'alice');
+      }
+    })();
+    tbl.refreshRowCount(table);
+  }
 });
 
 afterAll(() => {
@@ -82,19 +86,20 @@ const ids = (d: Record<string, unknown>, agent: boolean) =>
 describe('a walk survives a write between two pages', () => {
   for (const agent of [true, false]) {
     const door = agent ? `/agent/v1/tables` : `/api/tables`;
+    const table = () => tables[agent ? 'agent' : 'human'];
     it(`${agent ? 'agent' : 'human'} door: every row seen exactly once, last page says nextCursor: null`, async () => {
       const seen: string[] = [];
-      let p = await call(agent, 'GET', `${door}/${table}/rows?limit=250`);
+      let p = await call(agent, 'GET', `${door}/${table()}/rows?limit=250`);
       expect(p.status).toBe(200);
       seen.push(...ids(p.data, agent));
       // A row from page 2 is written: it moves to the top of updated_at DESC.
-      const victim = agent ? 'r0100' : 'r0101';
+      const victim = 'r0100';
       expect(seen).not.toContain(victim);
-      const w = await call(false, 'POST', `/api/tables/${table}/rows`, { id: victim, values: { note: 'moved' } });
+      const w = await call(false, 'POST', `/api/tables/${table()}/rows`, { id: victim, values: { note: 'moved' } });
       expect(w.status).toBe(200);
       let pages = 1;
       while (p.data.nextCursor) {
-        p = await call(agent, 'GET', `${door}/${table}/rows?limit=250&cursor=${encodeURIComponent(String(p.data.nextCursor))}`);
+        p = await call(agent, 'GET', `${door}/${table()}/rows?limit=250&cursor=${encodeURIComponent(String(p.data.nextCursor))}`);
         expect(p.status).toBe(200);
         seen.push(...ids(p.data, agent));
         if (++pages > 10) throw new Error('walk does not end');
@@ -108,15 +113,15 @@ describe('a walk survives a write between two pages', () => {
   }
 
   it('a single-page table still answers nextCursor: null on both doors', async () => {
-    const a = await call(true, 'GET', `/agent/v1/tables/${table}/rows?limit=500&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
+    const a = await call(true, 'GET', `/agent/v1/tables/${tables.agent}/rows?limit=500&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
     expect(a.data.rows).toHaveLength(1);
     expect(a.data.nextCursor).toBeNull();
-    const h = await call(false, 'GET', `/api/tables/${table}/rows?limit=5&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
+    const h = await call(false, 'GET', `/api/tables/${tables.human}/rows?limit=5&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
     expect(h.data.rows).toHaveLength(1);
     expect(h.data.nextCursor).toBeNull();
   });
 
   it('a cursor that is not ours is refused, not silently restarted at page 1', async () => {
-    expect((await call(true, 'GET', `/agent/v1/tables/${table}/rows?cursor=250`)).status).toBe(400);
+    expect((await call(true, 'GET', `/agent/v1/tables/${tables.agent}/rows?cursor=250`)).status).toBe(400);
   });
 });

@@ -269,6 +269,8 @@ export const rustfsStore: TableStore = {
         return dir === 'desc' ? -cmp : cmp;
       });
     }
+    // ponytail: the scan leg pages by OFFSET (only the fast path's S3 token is
+    // write-stable), so a mid-walk write can skip a row here; libsql has the keyset.
     const offset = q.cursor ? Number(q.cursor) || 0 : 0;
     return {
       rows: rows.slice(offset, offset + q.limit),

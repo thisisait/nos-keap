@@ -719,7 +719,7 @@ export function registerApiRoutes(app: Express) {
       // simply not in the page (a row-only grantee sees exactly their rows).
       const c = callerOf(req);
       const page = await storeFor(t.driver).listRows(t.id, parsed.data);
-      ok(res, { ...page, rows: page.rows.filter((r) => canReadRowAs(t, r.sharing, c)) });
+      ok(res, { rows: page.rows.filter((r) => canReadRowAs(t, r.sharing, c)), nextCursor: page.nextCursor ?? null });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'query failed');
     }
