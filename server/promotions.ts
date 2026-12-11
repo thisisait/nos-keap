@@ -54,7 +54,7 @@ export interface ObjectDraft {
 /** 'table-' ids are table cards and projected rows; saveObject gives them to
  *  whoever saves, so a pinned draft id there would take a table's object. */
 function assertDraftId(draft: ObjectDraft): void {
-  if (draft?.id?.startsWith('table-')) throw new Error("a draft id may not start with 'table-'");
+  if (draft?.id && isReservedObjectId(draft.id)) throw new Error('table- ids are reserved for tables');
 }
 
 /** Validate a proposal draft; returns the broken anchors (must be []). */
@@ -176,7 +176,6 @@ export function decide(
   const broken = brokenAnchors(draft);
   if (broken.length) throw new Error(`draft anchors vanished from taxonomy: ${broken.join(', ')}`);
   const objectId = draft.id ?? crypto.randomUUID();
-  if (isReservedObjectId(objectId)) throw new Error('table- ids are reserved for tables');
   db.saveObject(p.proposedBy, {
     id: objectId,
     type: draft.type,
