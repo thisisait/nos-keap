@@ -51,6 +51,12 @@ export interface ObjectDraft {
   tags?: string[];
 }
 
+/** 'table-' ids are table cards and projected rows; saveObject gives them to
+ *  whoever saves, so a pinned draft id there would take a table's object. */
+function assertDraftId(draft: ObjectDraft): void {
+  if (draft?.id?.startsWith('table-')) throw new Error("a draft id may not start with 'table-'");
+}
+
 /** Validate a proposal draft; returns the broken anchors (must be []). */
 function brokenAnchors(draft: ObjectDraft): string[] {
   const refs = extractRefs(draft.body, draft.resource) as ObjectRef[];
@@ -63,6 +69,7 @@ export function propose(
   rationale: string | undefined,
   proposedBy: string,
 ): { id: string } {
+  assertDraftId(draft);
   const capture = db.getAllMetadataApi('', true).find((c) => c.id === captureId);
   if (!capture) throw new Error(`unknown capture ${captureId}`);
   if (!draft?.type || !draft?.title) throw new Error('object draft needs type + title');
@@ -165,6 +172,7 @@ export function decide(
 
   // Approve: materialize the object through the standard write path.
   const draft = p.object as ObjectDraft;
+  assertDraftId(draft); // a proposal stored before the guard
   const broken = brokenAnchors(draft);
   if (broken.length) throw new Error(`draft anchors vanished from taxonomy: ${broken.join(', ')}`);
   const objectId = draft.id ?? crypto.randomUUID();

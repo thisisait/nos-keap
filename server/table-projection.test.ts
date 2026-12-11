@@ -107,6 +107,15 @@ describe('a projected id belongs to the table', () => {
   });
 });
 
+describe('a projected id belongs to the table (promotion door)', () => {
+  it("a promotion draft may not pin an id under 'table-'", async () => {
+    const { propose } = await import('./promotions');
+    expect(() => propose('no-such-capture', { id: 'table-t', type: 'note', title: 'take' }, undefined, 'mallory')).toThrow(
+      /table-/,
+    );
+  });
+});
+
 describe('drop', () => {
   it('removes the row objects with the table (probe B)', async () => {
     await create('proj');

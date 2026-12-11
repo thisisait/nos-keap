@@ -603,6 +603,8 @@ function inProjectionWindow(t: Omit<TableInfo, 'capabilities'>, rowId: string): 
   return windowRowIds(t.id).includes(rowId);
 }
 
+// ponytail: no index on (table_id, created_at), so an over-cap table sorts its
+// rows per write; add that index when engram-sized tables make it show.
 function windowRowIds(tableId: string): string[] {
   return (
     db
