@@ -29,7 +29,7 @@
  */
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { canonicalUid } from './uid';
+import { canonicalUid, slugifyUid } from './uid';
 
 export interface KeapUser {
   id: string; // canonical per-user key (canonicalUid of username) scoping all user rows
@@ -45,6 +45,8 @@ declare global {
   namespace Express {
     interface Request {
       user: KeapUser;
+      /** The door that speaks for req.user (Txn-Token act.sub); unset on the proxy path. */
+      actor?: string;
     }
   }
 }
@@ -63,6 +65,10 @@ const LOCAL_DEV_USER: KeapUser = {
 };
 
 export function identityMiddleware(req: Request, res: Response, next: NextFunction) {
+  // A door (face BFF, thalamus, ...) speaks for a person with a Bone-signed
+  // Txn-Token (nOS files/anatomy/contracts/delegation.yml). Its presence decides
+  // the path: a token that does not verify is 401, never a fall back to headers.
+  if (req.headers['txn-token'] !== undefined) return delegatedIdentity(req, res, next);
   // The X-Authentik-* headers above are plain request headers — any host
   // process that can reach the loopback port can forge them and mint an admin.
   // KEAP_PROXY_SHARED_SECRET closes that: when set, only the forward-auth
@@ -119,6 +125,71 @@ export function identityMiddleware(req: Request, res: Response, next: NextFuncti
     isAdmin: groups.some((g) => ADMIN_GROUPS.has(g)),
   };
   next();
+}
+
+const SKEW_S = 30;
+const MAX_LIFE_S = 300;
+const READ_METHODS = new Set(['GET', 'HEAD']);
+
+function delegatedIdentity(req: Request, res: Response, next: NextFunction) {
+  const claims = verifyTxnToken(header(req, 'txn-token') ?? '');
+  if (!claims) {
+    return res.status(401).json({ success: false, error: 'unauthenticated: invalid delegation token' });
+  }
+  const { sub, groups, scopes, actor } = claims;
+  if (RESERVED_UIDS.has(sub)) {
+    return res.status(403).json({ success: false, error: `identity '${sub}' is reserved` });
+  }
+  const need = READ_METHODS.has(req.method) ? ['keap.read', 'keap.write'] : ['keap.write'];
+  if (!need.some((s) => scopes.includes(s))) {
+    return res.status(403).json({ success: false, error: `delegation token lacks ${need.at(-1)}` });
+  }
+  req.user = {
+    id: sub,
+    username: sub,
+    email: null,
+    name: null,
+    groups,
+    isAdmin: groups.some((g) => ADMIN_GROUPS.has(g)),
+  };
+  req.actor = actor;
+  next();
+}
+
+/** Ed25519 compact JWS against KEAP_DELEGATION_JWKS; null on any doubt. */
+function verifyTxnToken(token: string) {
+  try {
+    const aud = process.env.KEAP_DELEGATION_AUD;
+    const keys: crypto.JsonWebKey[] = JSON.parse(process.env.KEAP_DELEGATION_JWKS ?? '{}').keys ?? [];
+    const parts = token.split('.');
+    if (!aud || parts.length !== 3) return null;
+    const [h, p, s] = parts;
+    const head = JSON.parse(Buffer.from(h, 'base64url').toString('utf8'));
+    if (head.alg !== 'EdDSA' || head.typ !== 'txntoken+jwt' || typeof head.kid !== 'string') return null;
+    const jwk = keys.find((k) => k?.kid === head.kid && k.kty === 'OKP' && k.crv === 'Ed25519');
+    const sig = Buffer.from(s, 'base64url');
+    if (!jwk || sig.length !== 64) return null;
+    const key = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: jwk.x }, format: 'jwk' });
+    if (!crypto.verify(null, Buffer.from(`${h}.${p}`), key, sig)) return null;
+    const c = JSON.parse(Buffer.from(p, 'base64url').toString('utf8'));
+    const now = Date.now() / 1000;
+    const groups = c.tctx?.groups;
+    if (
+      c.nos_deleg !== 1 ||
+      typeof c.aud !== 'string' || c.aud !== aud ||
+      typeof c.exp !== 'number' || typeof c.iat !== 'number' ||
+      now > c.exp + SKEW_S || c.iat > now + SKEW_S || c.exp - c.iat > MAX_LIFE_S ||
+      typeof c.sub !== 'string' || !c.sub || slugifyUid(c.sub) !== c.sub ||
+      typeof c.act?.sub !== 'string' || !c.act.sub ||
+      !Array.isArray(groups) || !groups.every((g: unknown) => typeof g === 'string') ||
+      typeof c.scope !== 'string'
+    ) {
+      return null;
+    }
+    return { sub: c.sub as string, groups: groups as string[], scopes: c.scope.split(' '), actor: c.act.sub };
+  } catch {
+    return null;
+  }
 }
 
 function timingSafeEq(a: string, b: string): boolean {
