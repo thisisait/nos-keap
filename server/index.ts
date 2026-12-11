@@ -30,6 +30,7 @@ import * as dbmod from './db';
 import { allNodes, registerExtNodes, applyDescriptionOverride } from './taxonomy';
 import { ensureLayout } from './layout';
 import { startFsSync } from './fs-sync';
+import { ensureCorpusFts } from './search';
 import { BUILD_VERSION } from './build-version';
 import { embedOrigins } from './embed-origins';
 import { startTopicSync } from './topics';
@@ -48,6 +49,7 @@ async function main() {
   // rebuild (and the embeddings pending diff) read the curated text.
   for (const row of dbmod.listNodeDescriptions()) applyDescriptionOverride(row);
   rebuildTaxonomyFts(allNodes());
+  ensureCorpusFts(); // the one full corpus_fts rebuild; writers keep it after
   ensureLayout(); // U1: bake star positions iff the root index changed
   // Track R3: seed the controlled relation vocabulary (idempotent) and mirror
   // the ToE concept_relations set into the generalized `relations` store as

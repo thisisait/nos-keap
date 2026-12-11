@@ -78,7 +78,11 @@ const files = walk(CANON).sort();
 // Dry-run must survive a missing DB file (the CI gate runs on a bare runner):
 // no DB simply means "blank system — every domain file would apply".
 const db = DRY && !existsSync(DB_PATH) ? null : new Database(DB_PATH, DRY ? { readonly: true } : {});
+// A batch: wait up to 30 s for the server's writes rather than die on BUSY
+// (the server itself waits 1.5 s). Before journal_mode, which takes a lock.
+if (db) db.exec('PRAGMA busy_timeout = 30000');
 if (!DRY) db.exec('PRAGMA journal_mode=WAL');
+if (!DRY) db.exec(`PRAGMA journal_size_limit = ${64 * 1024 * 1024}`);
 // Marker + relation tables (ship in server/db.ts SCHEMA; guard for a pre-boot DB).
 if (!DRY) {
   db.exec(`CREATE TABLE IF NOT EXISTS knowledge_imports (import_key TEXT PRIMARY KEY, source_sha TEXT NOT NULL, n_nodes INTEGER NOT NULL DEFAULT 0, n_relations INTEGER NOT NULL DEFAULT 0, applied_at TEXT NOT NULL)`);

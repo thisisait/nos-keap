@@ -22,6 +22,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runMigrations } from './migrations';
 import { readableVisibilitiesFor } from './rbac';
+import { captureText, noteText, objectText } from './objects';
+import { getNode } from './taxonomy';
 
 let db: Database.Database | null = null;
 let vectorsOk = false;
@@ -90,6 +92,14 @@ const SCHEMA = [
      last_updated INTEGER DEFAULT (strftime('%s','now')),
      total_items INTEGER DEFAULT 0,
      completed_items INTEGER DEFAULT 0
+   )`,
+  // Lexical leg of hybrid search + its item → rowid map (see upsertCorpusFts).
+  `CREATE VIRTUAL TABLE IF NOT EXISTS corpus_fts USING fts5(kind UNINDEXED, ref_id UNINDEXED, text)`,
+  `CREATE TABLE IF NOT EXISTS corpus_fts_keys (
+     id INTEGER PRIMARY KEY,
+     kind TEXT NOT NULL,
+     ref_id TEXT NOT NULL,
+     UNIQUE (kind, ref_id)
    )`,
   `CREATE TABLE IF NOT EXISTS app_settings (
      user_id TEXT NOT NULL DEFAULT 'local',
@@ -345,7 +355,12 @@ export async function initDb(): Promise<void> {
   if (db) return;
   fs.mkdirSync(DATA_DIR, { recursive: true });
   db = new Database(DB_PATH);
+  // Wait for another connection's transaction (ingest, a backup) instead of
+  // failing at once. Short: the driver is synchronous, so a wait stalls every
+  // request. ingest.mjs, a batch, waits 30 s. Set before journal_mode, which locks.
+  db.pragma('busy_timeout = 1500');
   db.pragma('journal_mode = WAL');
+  db.pragma(`journal_size_limit = ${64 * 1024 * 1024}`); // WAL shrinks back after a checkpoint
   for (const stmt of SCHEMA) db.exec(stmt);
   runMigrations(db);
   // Vector tables degrade gracefully: if the runtime lacks the libSQL vector
@@ -603,10 +618,12 @@ export function saveTaxonomyMetadata(metadata: { id: string; data: CuratedNoteDa
          updated_at = excluded.updated_at`,
     )
     .run(metadata.id, JSON.stringify(metadata.data), updatedBy);
+  upsertCorpusFts('note', metadata.id, noteText(getNode(metadata.id)?.name, metadata.data));
 }
 
 export function deleteTaxonomyMetadata(id: string): void {
   getDb().prepare('DELETE FROM taxonomy_metadata WHERE id = ?').run(id);
+  deleteCorpusFts('note', id);
 }
 
 // ── Captured page metadata (owner-scoped; admins see all) ────────────────────
@@ -738,6 +755,7 @@ export function saveMetadataApi(
       intake?.source ?? null,
       intake?.modality ?? null,
     );
+  upsertCorpusFts('capture', metadata.id, captureText(metadata));
 }
 
 // ── Homepage tiles (per-user UI config) ──────────────────────────────────────
@@ -1044,10 +1062,12 @@ export function saveObject(
       o.links ? JSON.stringify(o.links) : null,
       o.visibility ?? 'private',
     );
+  upsertCorpusFts('object', o.id, objectText(o));
 }
 
 export function deleteObject(id: string): void {
   getDb().prepare('DELETE FROM knowledge_objects WHERE id = ?').run(id);
+  deleteCorpusFts('object', id);
 }
 
 /** Distinct types in use — the "recent types" suggestions in the object form. */
@@ -1249,7 +1269,10 @@ export function countObjectsByOwner(userId: string): number {
  *  this + the row delete in ONE enclosing transaction). The orphaned vectors
  *  are reaped by the next pruneEmbeddings pass. */
 export function deleteObjectsByOwner(userId: string): number {
-  return getDb().prepare('DELETE FROM knowledge_objects WHERE user_id = ?').run(userId).changes;
+  const d = getDb();
+  const ids = d.prepare('SELECT id FROM knowledge_objects WHERE user_id = ?').all(userId) as Array<{ id: string }>;
+  for (const { id } of ids) deleteCorpusFts('object', id);
+  return d.prepare('DELETE FROM knowledge_objects WHERE user_id = ?').run(userId).changes;
 }
 
 /** Flip visibility on every object of one owner — the ACL half of a mapping
@@ -1411,21 +1434,58 @@ function ftsQuery(query: string): string {
 
 // ── Corpus full-text index (S4 — lexical leg of RRF hybrid search) ───────────
 // One FTS5 table over EVERY searchable item (taxonomy nodes, captures,
-// curated notes, knowledge objects). Rebuilt from the same canonical texts
-// the embedding pipeline uses, so the lexical and vector legs of the hybrid
-// search always describe the same corpus.
+// curated notes, knowledge objects), kept by the writers above with the same
+// canonical texts the embedding pipeline uses (objects.ts). kind/ref_id are
+// UNINDEXED, so a delete by them scans the whole table (~7 ms at 50k rows);
+// corpus_fts_keys maps each item to its FTS rowid so a write touches one row.
+// Plain statements, no transaction: writers run inside callers' transactions.
 
+// Prepared once per connection: the boot rebuild runs these per item (50k rows:
+// ~0.9 s hoisted vs ~1.7 s re-preparing each time).
+type Stmt = Database.Statement;
+let ftsStmts: { d: Database.Database; key: Stmt; find: Stmt; del: Stmt; ins: Stmt; delKey: Stmt } | null = null;
+function fts() {
+  const d = getDb();
+  if (ftsStmts?.d !== d) {
+    ftsStmts = {
+      d,
+      key: d.prepare(
+        `INSERT INTO corpus_fts_keys (kind, ref_id) VALUES (?, ?)
+         ON CONFLICT(kind, ref_id) DO UPDATE SET kind = excluded.kind RETURNING id`,
+      ),
+      find: d.prepare('SELECT id FROM corpus_fts_keys WHERE kind = ? AND ref_id = ?'),
+      del: d.prepare('DELETE FROM corpus_fts WHERE rowid = ?'),
+      ins: d.prepare('INSERT INTO corpus_fts (rowid, kind, ref_id, text) VALUES (?, ?, ?, ?)'),
+      delKey: d.prepare('DELETE FROM corpus_fts_keys WHERE id = ?'),
+    };
+  }
+  return ftsStmts;
+}
+
+export function upsertCorpusFts(kind: EmbeddingKind, refId: string, text: string): void {
+  const s = fts();
+  const { id } = s.key.get(kind, refId) as { id: number };
+  s.del.run(id);
+  s.ins.run(id, kind, refId, text);
+}
+
+export function deleteCorpusFts(kind: EmbeddingKind, refId: string): void {
+  const s = fts();
+  const row = s.find.get(kind, refId) as { id: number } | undefined;
+  if (!row) return;
+  s.del.run(row.id);
+  s.delKey.run(row.id);
+}
+
+/** The full rebuild — boot only (search.ts ensureCorpusFts). */
 export function rebuildCorpusFts(
   rows: Array<{ kind: EmbeddingKind; refId: string; text: string }>,
 ): void {
   const d = getDb();
-  d.exec(
-    `CREATE VIRTUAL TABLE IF NOT EXISTS corpus_fts USING fts5(kind UNINDEXED, ref_id UNINDEXED, text)`,
-  );
   const rebuild = d.transaction(() => {
     d.prepare('DELETE FROM corpus_fts').run();
-    const insert = d.prepare('INSERT INTO corpus_fts (kind, ref_id, text) VALUES (?, ?, ?)');
-    for (const r of rows) insert.run(r.kind, r.refId, r.text);
+    d.prepare('DELETE FROM corpus_fts_keys').run();
+    for (const r of rows) upsertCorpusFts(r.kind, r.refId, r.text);
   });
   rebuild();
 }

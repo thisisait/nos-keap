@@ -27,7 +27,7 @@
 import crypto from 'node:crypto';
 import * as db from './db';
 import { getNode } from './taxonomy';
-import { extractRefs, anchorNodeIds, type ObjectRef } from './objects';
+import { extractRefs, anchorNodeIds, nodeText, type ObjectRef } from './objects';
 import { markCorpusDirty } from './search';
 
 export type Decision = 'approve' | 'reject';
@@ -334,7 +334,7 @@ export function materializeDescription(promotionId: string, decidedBy: string): 
   // Consumer-first (llms.txt lesson): FTS + corpus flip in the same step;
   // the embeddings pending diff picks the changed content_hash up next sync.
   rebuildTaxonomyFts(allNodes());
-  markCorpusDirty();
+  db.upsertCorpusFts('taxonomy', draft.nodeId, nodeText(getNode(draft.nodeId)!));
   db.setPromotionDecision(promotionId, 'approved', decidedBy, draft.nodeId);
   return { nodeId: draft.nodeId };
 }
@@ -481,7 +481,7 @@ export function materializeNode(promotionId: string, decidedBy: string): { nodeI
   registerExtNode({ id: nodeId, parentId: parent.id, name: draft.name, description: draft.description, zone });
   rebuildTaxonomyFts(allNodes());
   appendExtNodeToLayout({ id: nodeId, parentId: parent.id, ordinal });
-  markCorpusDirty();
+  db.upsertCorpusFts('taxonomy', nodeId, nodeText(getNode(nodeId)!));
   db.setPromotionDecision(promotionId, 'approved', decidedBy, nodeId);
   return { nodeId };
 }

@@ -61,7 +61,31 @@ export function anchorNodeIds(refs: ObjectRef[]): string[] {
   return refs.filter((r) => r.kind === 'node').map((r) => r.ref);
 }
 
-/** Canonical embeddable text — mirrors nodeText/captureText in embeddings.ts. */
+// ── Canonical embeddable text per kind ────────────────────────────────────────
+// One definition each: the embeddings pipeline and corpus_fts read these, so
+// the vector and lexical legs describe one corpus. No imports here on purpose:
+// db.ts calls these from its writers.
+
+export function nodeText(n: { name: string; path: string; description?: string }): string {
+  return [n.name, n.path, n.description ?? ''].filter(Boolean).join('\n');
+}
+
+export function captureText(c: { title: string; description?: string; url?: string; domain?: string }): string {
+  return [c.title, c.description ?? '', c.domain ?? '', c.url ?? ''].filter(Boolean).join('\n');
+}
+
+export function noteText(nodeName: string | undefined, data: unknown): string {
+  // Curated notes are arbitrary JSON — flatten string values, skip structure.
+  const parts: string[] = nodeName ? [nodeName] : [];
+  const walk = (v: unknown): void => {
+    if (typeof v === 'string') parts.push(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+  };
+  walk(data);
+  return parts.join('\n').slice(0, 4000);
+}
+
 export function objectText(o: {
   type: string;
   title: string;

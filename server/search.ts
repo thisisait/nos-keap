@@ -11,13 +11,13 @@
  * RRF beats naive context concatenation (HybridRAG's precision collapse)
  * and needs no score calibration between legs.
  *
- * The lexical index is rebuilt lazily: write paths call markCorpusDirty()
- * and the next search re-derives corpus_fts from the SAME canonical texts
- * the embedding pipeline serves — the two legs always describe one corpus.
- * At personal-corpus scale (~1–10k rows) a full rebuild is a few ms.
+ * The lexical index is kept by the writers: db.ts upserts/deletes an item's
+ * corpus_fts entry with the SAME canonical text the embedding pipeline serves
+ * (objects.ts), so the two legs always describe one corpus. The full rebuild
+ * runs once per process, at boot — which is also after any migration.
  */
 import * as db from './db';
-import { allSources, embedText, EMBED_MODEL } from './embeddings';
+import { corpusTexts, embedText, EMBED_MODEL } from './embeddings';
 import { getNode, nodeLevel } from './taxonomy';
 import { anchorNodeIds, type ObjectRef } from './objects';
 
@@ -43,18 +43,16 @@ export function isNavHub(h: { kind: db.EmbeddingKind; refId: string }): boolean 
   return h.kind === 'taxonomy' && !!getNode(h.refId) && nodeLevel(h.refId) <= HUB_MAX_LEVEL;
 }
 
-let corpusDirty = true;
+let corpusBuilt = false;
 
-/** Call after any write to objects / captures / curated metadata. */
-export function markCorpusDirty(): void {
-  corpusDirty = true;
-}
+/** No-op: the writers keep corpus_fts (K6). Kept until the callers go (K7). */
+export function markCorpusDirty(): void {}
 
-/** Exported for the row erase, which cannot wait for the next search. */
+/** The boot rebuild — first call only. index.ts calls it at startup. */
 export function ensureCorpusFts(): void {
-  if (!corpusDirty) return;
-  db.rebuildCorpusFts(allSources());
-  corpusDirty = false;
+  if (corpusBuilt) return;
+  db.rebuildCorpusFts(corpusTexts());
+  corpusBuilt = true;
 }
 
 export interface SearchHit {

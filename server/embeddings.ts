@@ -18,7 +18,7 @@
 import crypto from 'node:crypto';
 import * as db from './db';
 import { allNodes } from './taxonomy';
-import { objectText } from './objects';
+import { captureText, nodeText, noteText, objectText } from './objects';
 
 export const EMBED_MODEL = process.env.KEAP_EMBED_MODEL ?? 'nomic-embed-text';
 export const EMBED_DIM = 768; // must match embeddings.vector F32_BLOB(768)
@@ -36,52 +36,27 @@ function hash(text: string): string {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-// ── Canonical embeddable text per kind ────────────────────────────────────────
+// ── Sources: every embeddable item with its current canonical text ───────────
 
-function nodeText(n: { name: string; path: string; description?: string }): string {
-  return [n.name, n.path, n.description ?? ''].filter(Boolean).join('\n');
-}
+export type CorpusText = Omit<PendingItem, 'contentHash'>;
 
-function captureText(c: { title: string; description?: string; url?: string; domain?: string }): string {
-  return [c.title, c.description ?? '', c.domain ?? '', c.url ?? ''].filter(Boolean).join('\n');
-}
-
-function noteText(nodeName: string | undefined, data: unknown): string {
-  // Curated notes are arbitrary JSON — flatten string values, skip structure.
-  const parts: string[] = nodeName ? [nodeName] : [];
-  const walk = (v: unknown): void => {
-    if (typeof v === 'string') parts.push(v);
-    else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-  };
-  walk(data);
-  return parts.join('\n').slice(0, 4000);
-}
-
-// ── Sources: every embeddable object with its current text + hash ─────────────
-
-export function allSources(): PendingItem[] {
-  const out: PendingItem[] = [];
+/** Text only — the corpus_fts rebuild reads this and needs no hash. */
+export function corpusTexts(): CorpusText[] {
+  const out: CorpusText[] = [];
   const nodeById = new Map(allNodes().map((n) => [n.id, n]));
 
-  for (const n of nodeById.values()) {
-    const text = nodeText(n);
-    out.push({ kind: 'taxonomy', refId: n.id, contentHash: hash(text), text });
-  }
-  for (const c of db.getAllMetadataApi('', true)) {
-    const text = captureText(c);
-    out.push({ kind: 'capture', refId: c.id, contentHash: hash(text), text });
-  }
+  for (const n of nodeById.values()) out.push({ kind: 'taxonomy', refId: n.id, text: nodeText(n) });
+  for (const c of db.getAllMetadataApi('', true)) out.push({ kind: 'capture', refId: c.id, text: captureText(c) });
   const notes = db.getTaxonomyMetadata();
   for (const note of Array.isArray(notes) ? notes : []) {
-    const text = noteText(nodeById.get(note.id)?.name, note.data);
-    out.push({ kind: 'note', refId: note.id, contentHash: hash(text), text });
+    out.push({ kind: 'note', refId: note.id, text: noteText(nodeById.get(note.id)?.name, note.data) });
   }
-  for (const o of db.getObjects('', true)) {
-    const text = objectText(o);
-    out.push({ kind: 'object', refId: o.id, contentHash: hash(text), text });
-  }
+  for (const o of db.getObjects('', true)) out.push({ kind: 'object', refId: o.id, text: objectText(o) });
   return out;
+}
+
+export function allSources(): PendingItem[] {
+  return corpusTexts().map((s) => ({ ...s, contentHash: hash(s.text) }));
 }
 
 /**
