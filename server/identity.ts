@@ -142,7 +142,7 @@ function delegatedIdentity(req: Request, res: Response, next: NextFunction) {
   }
   const need = READ_METHODS.has(req.method) ? ['keap.read', 'keap.write'] : ['keap.write'];
   if (!need.some((s) => scopes.includes(s))) {
-    return res.status(403).json({ success: false, error: `delegation token lacks ${need.at(-1)}` });
+    return res.status(403).json({ success: false, error: `delegation token lacks ${need[0]}` });
   }
   req.user = {
     id: sub,
