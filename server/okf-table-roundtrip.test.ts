@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,6 +48,9 @@ describe('OKF round trip with a table', () => {
     expect(db.getObject('table-ideas')).toBeTruthy();
     expect(db.getObject('table-ideas:row-r1')).toBeTruthy();
     const zip = okf.exportBundle(OWNER, true);
+    const files = Object.entries(unzipSync(zip)).filter(([n]) => n.startsWith('objects/'));
+    expect(files).toHaveLength(1);
+    expect(files.some(([, raw]) => /id: table-/.test(strFromU8(raw)))).toBe(false);
     // A clean target: nothing of the source left in the corpus.
     for (const o of db.getObjects(OWNER, true)) db.deleteObject(o.id);
 
@@ -55,5 +59,18 @@ describe('OKF round trip with a table', () => {
     expect(report.queued).toBe(1);
     const captures = db.getAllMetadataApi('', true).filter((c) => c.id.startsWith('okf-'));
     expect(captures).toHaveLength(report.queued);
+  });
+
+  it('skips a table card and row from an older bundle without saving a capture', () => {
+    const card = (id: string, type: string) => strToU8(`---\ntype: ${type}\ntitle: ${id}\nkeap:\n  id: ${id}\n---\n\nbody\n`);
+    const zip = zipSync({
+      'objects/table/old-card.md': card('table-old', 'table'),
+      'objects/idea/old-row.md': card('table-old:row-r1', 'idea'),
+    });
+    const before = db.getAllMetadataApi('', true).filter((c) => c.id.startsWith('okf-')).length;
+    const report = okf.importBundle(zip, 'moderator');
+    expect(db.getAllMetadataApi('', true).filter((c) => c.id.startsWith('okf-'))).toHaveLength(before);
+    expect(report.errors).toEqual([]);
+    expect(report.skippedDerived).toBe(2);
   });
 });
