@@ -23,7 +23,6 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type Database from 'libsql';
 import * as db from './db';
-import { ensureCorpusFts } from './search';
 import { extractRefs } from './objects';
 import { rustfsStore } from './tables-rustfs';
 import {
@@ -665,27 +664,20 @@ function readProjectedRows(tableId: string): TableRow[] {
 }
 
 /**
- * history.onDelete 'erase': secure_delete zeroes freed pages while `fn` runs,
- * then ONE finalize per request — FTS rebuild + segment merge so the deleted
- * text is not left in an unmerged b-tree, and a WAL truncate.
+ * history.onDelete 'erase': ONE finalize per request — an FTS segment merge so
+ * the deleted text is not left in an unmerged b-tree, then a WAL truncate.
+ * Freed pages are already zeroed: initDb turns secure_delete on for every write.
  */
 function withErase(erase: boolean, fn: () => void): void {
   if (!erase) return fn();
-  const d = db.getDb();
-  const prior = d.pragma('secure_delete', { simple: true });
-  d.pragma('secure_delete = ON');
   try {
     fn();
   } finally {
-    try {
-      ensureCorpusFts();
-      d.exec("INSERT INTO corpus_fts(corpus_fts) VALUES('optimize')");
-      // ponytail: TRUNCATE drops the WAL frames holding the old pages; a reader
-      // holding the WAL makes it a no-op until the next checkpoint.
-      d.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      d.pragma(`secure_delete = ${Number(prior) ? 'ON' : 'OFF'}`);
-    }
+    const d = db.getDb();
+    d.exec("INSERT INTO corpus_fts(corpus_fts) VALUES('optimize')");
+    // ponytail: TRUNCATE drops the WAL frames holding the old pages; a reader
+    // holding the WAL makes it a no-op until the next checkpoint.
+    d.pragma('wal_checkpoint(TRUNCATE)');
   }
 }
 

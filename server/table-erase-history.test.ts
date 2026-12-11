@@ -149,6 +149,18 @@ describe('a table that declares history.onDelete erase', () => {
   });
 });
 
+describe('a value an earlier update overwrote', () => {
+  // The update frees the old cell; a much shorter new value leaves its head
+  // (with SECRET-A) in the page unless secure_delete was on at that write.
+  it('is gone from every file after the erase delete', async () => {
+    expect((await call(AGENT, 'POST', '/agent/v1/tables', { slug: 'overwrite', title: 'Overwrite', columns: COLUMNS, history: { onDelete: 'erase' } })).status).toBe(200);
+    expect((await call(AGENT, 'POST', '/agent/v1/tables/overwrite/rows', { __id: 'o1', title: 'T', opinion: 'SECRET-A' + '.'.repeat(400) })).status).toBe(200);
+    expect((await call(AGENT, 'POST', '/agent/v1/tables/overwrite/rows', { __id: 'o1', opinion: 'B' })).status).toBe(200);
+    expect((await call(ROOT, 'DELETE', '/api/tables/overwrite/rows/o1')).status).toBe(200);
+    expect(filesHolding('SECRET-A')).toEqual([]);
+  });
+});
+
 describe('a default table (no history block)', () => {
   it('keeps its full lineage after delete, as before', async () => {
     expect((await call(AGENT, 'POST', '/agent/v1/tables', { slug: 'journal', title: 'Journal', columns: COLUMNS })).status).toBe(200);

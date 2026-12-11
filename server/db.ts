@@ -361,6 +361,9 @@ export async function initDb(): Promise<void> {
   db.pragma('busy_timeout = 1500');
   db.pragma('journal_mode = WAL');
   db.pragma(`journal_size_limit = ${64 * 1024 * 1024}`); // WAL shrinks back after a checkpoint
+  // Freed bytes are zeroed on every write, so an erase leaves no value an earlier
+  // UPDATE overwrote. Per connection, so set here, once.
+  db.pragma('secure_delete = ON');
   for (const stmt of SCHEMA) db.exec(stmt);
   runMigrations(db);
   // Vector tables degrade gracefully: if the runtime lacks the libSQL vector
