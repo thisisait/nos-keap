@@ -40,7 +40,7 @@
 import crypto from 'node:crypto';
 import type { Express, Request, Response, NextFunction } from 'express';
 import * as db from './db';
-import { TOKEN_RW, TOKEN_CAPTURE, tokenEquals, bearerOf } from './tokens';
+import { TOKEN_RW, TOKEN_CAPTURE, agentPrincipals, bearerOf, principalOf, tokenEquals } from './tokens';
 
 const ok = (res: Response, data?: unknown) => res.json({ success: true, data });
 const fail = (res: Response, status: number, error: string) =>
@@ -149,9 +149,19 @@ export function normalizeAndSaveCapture(e: CaptureEnvelope, attribution: string)
 // ── Ingest surface (/ingest/v1/*) — device tier, no identity headers ─────────
 
 function captureAuth(req: Request, res: Response, next: NextFunction) {
-  if (!TOKEN_CAPTURE && !TOKEN_RW) return fail(res, 503, 'ingest disabled: no capture token configured');
+  // Named capture principals, and estate rw ones (rw implies capture). A
+  // narrow rw principal reaches only its granted tables, not this queue.
+  const registry = agentPrincipals().filter((p) => p.scope === 'capture' || (p.scope === 'rw' && p.reach === 'estate'));
+  if (!TOKEN_CAPTURE && !TOKEN_RW && !registry.length) {
+    return fail(res, 503, 'ingest disabled: no capture token configured');
+  }
   const token = bearerOf(req.headers.authorization);
   if (!token) return fail(res, 401, 'missing bearer token');
+  const named = principalOf(token, registry);
+  if (named) {
+    res.locals.attribution = `agent:${named.name}`;
+    return next();
+  }
   const okToken =
     (TOKEN_CAPTURE && tokenEquals(token, TOKEN_CAPTURE)) || (TOKEN_RW && tokenEquals(token, TOKEN_RW));
   if (!okToken) return fail(res, 401, 'invalid token');
@@ -170,9 +180,10 @@ export function registerIngestRoutes(app: Express) {
     } catch (err) {
       return fail(res, 400, (err as Error).message);
     }
-    // Attribution comes from the ENVELOPE (token tier is shared per class,
-    // devices self-identify) — never from identity headers on this surface.
-    const attribution = `${envelope.source.kind}:${envelope.source.name}`;
+    // A named principal is attributed by its registry name. A shared token's
+    // tier is per class, so devices self-identify through the ENVELOPE —
+    // never through identity headers on this surface.
+    const attribution = String(res.locals.attribution ?? `${envelope.source.kind}:${envelope.source.name}`);
     try {
       const { id } = normalizeAndSaveCapture(envelope, attribution);
       res.status(201).json({ success: true, data: { id, queued: true, attribution } });

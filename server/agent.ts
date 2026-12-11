@@ -32,7 +32,7 @@ import { allNodes } from './taxonomy';
 import { normalizeAndSaveCapture, parseEnvelope } from './intake';
 import { syncAllFs, syncMapping, fsSyncStatus, USER_FILES_DIR } from './fs-sync';
 import { scheduleTopicRecluster, clusterTopics } from './topics';
-import { assertRowProjectionAllowed, RowMismatchError, RowNotFoundError, TableExistsError, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
+import { assertRowProjectionAllowed, RowMismatchError, RowNotFoundError, TableExistsError, claimRow, getTable, hasRowGrantFor, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
 import { extractRowSharing, sharedWithSchema, type Principal } from '../shared/contracts/visibility';
 import {
   createTableRequestSchema,
@@ -43,6 +43,7 @@ import {
   viewMetaSchema,
   validateViewMeta,
   type GraphMeta,
+  type TableInfo,
   type ViewMeta,
 } from '../shared/contracts/table';
 import { cortexValidateRequestSchema } from '../shared/contracts/cortex';
@@ -57,7 +58,8 @@ import {
   remoteValidate,
 } from './cortex-backend';
 import { listRoots } from './fs-roots';
-import { TOKEN_RO, TOKEN_RW, tokenEquals } from './tokens';
+import { TOKEN_RO, TOKEN_RW, agentPrincipals, bearerOf, principalOf, tokenEquals, type PrincipalReach } from './tokens';
+import { canReadRowAs, canReadTableAs, canShareRowAs, canWriteRowAs, canWriteTableAs, type ShareCaller } from './rbac';
 import { candidatePairs, anchoredCandidates, DEFAULT_MAX_DISTANCE, type CandidatePair } from './relations';
 
 const ok = (res: Response, data?: unknown) => res.json({ success: true, data });
@@ -87,25 +89,60 @@ declare global {
     interface Request {
       agentScope?: AgentScope;
       agentName?: string;
+      agentReach?: PrincipalReach;
+      /** true = the name came from KEAP_AGENT_PRINCIPALS, not the header */
+      agentNamed?: boolean;
     }
   }
 }
 
+/** Capture principals are ingest-only: they never open /agent/v1. */
+const agentDoorPrincipals = () => agentPrincipals().filter((p) => p.scope !== 'capture');
+
+/** The ONLY routes a narrow principal reaches (B3): its granted tables' rows.
+ *  Everything else — corpus, graph, table declaration, sharing, referrers —
+ *  is 403 here, so a new route is closed to narrow callers by default. */
+const NARROW_ROUTES = new Set([
+  'GET /agent/v1/whoami',
+  'GET /agent/v1/tables',
+  'GET /agent/v1/tables/:slug',
+  'GET /agent/v1/tables/:slug/rows',
+  'GET /agent/v1/tables/:slug/rows/:rowId',
+  'GET /agent/v1/tables/:slug/search',
+  'POST /agent/v1/tables/:slug/rows',
+  'POST /agent/v1/tables/:slug/rows/:rowId/claim',
+  'POST /agent/v1/tables/:slug/rows/:rowId/release',
+]);
+
 function agentAuth(required: AgentScope) {
   return (req: Request, res: Response, next: NextFunction) => {
-    if (!TOKEN_RO && !TOKEN_RW) return fail(res, 503, 'agent surface disabled: no agent token configured');
-    const auth = req.headers.authorization ?? '';
-    const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+    const registry = agentDoorPrincipals();
+    if (!TOKEN_RO && !TOKEN_RW && !registry.length) {
+      return fail(res, 503, 'agent surface disabled: no agent token configured');
+    }
+    const token = bearerOf(req.headers.authorization);
     if (!token) return fail(res, 401, 'missing bearer token');
 
-    let scope: AgentScope | null = null;
-    if (TOKEN_RW && tokenEquals(token, TOKEN_RW)) scope = 'rw';
-    else if (TOKEN_RO && tokenEquals(token, TOKEN_RO)) scope = 'ro';
+    // The registry first: a match names the agent and the header is ignored.
+    const named = principalOf(token, registry);
+    let scope: AgentScope | null = named ? (named.scope as AgentScope) : null;
+    if (!named) {
+      if (TOKEN_RW && tokenEquals(token, TOKEN_RW)) scope = 'rw';
+      else if (TOKEN_RO && tokenEquals(token, TOKEN_RO)) scope = 'ro';
+    }
     if (!scope) return fail(res, 401, 'invalid token');
     if (required === 'rw' && scope !== 'rw') return fail(res, 403, 'write scope required');
+    const reach = named?.reach ?? 'estate';
+    if (reach === 'narrow') {
+      if (!NARROW_ROUTES.has(`${req.method} ${req.route?.path}`)) return fail(res, 403, 'outside a narrow principal\'s reach');
+      // expand follows rowRefs into other tables; refused before any lookup.
+      if (String(req.query.expand ?? '').trim()) return fail(res, 403, 'expand crosses tables');
+    }
 
     req.agentScope = scope;
-    req.agentName = String(req.headers['x-keap-agent'] ?? 'unknown').slice(0, 64);
+    req.agentReach = reach;
+    req.agentNamed = Boolean(named);
+    req.agentName = named ? named.name : String(req.headers['x-keap-agent'] ?? 'unknown').slice(0, 64);
     next();
   };
 }
@@ -193,7 +230,7 @@ export function registerAgentRoutes(app: Express) {
         // not tell them apart: an image labelled with one version and built from
         // another is invisible from the inside, which is how a dead pin survives.
         version: BUILD_VERSION,
-        surface: TOKEN_RO || TOKEN_RW ? 'enabled' : 'disabled',
+        surface: TOKEN_RO || TOKEN_RW || agentDoorPrincipals().length ? 'enabled' : 'disabled',
         corpus: { taxonomyNodes: taxonomyNodeCount(), ...stats },
         embeddings: db.embeddingStats(),
         // Durability surface. `database.id` changes if and only if the DB file was
@@ -228,6 +265,11 @@ export function registerAgentRoutes(app: Express) {
           ok(res, { ...payload, cortex: null });
         });
     },
+  );
+
+  // The reader nOS verifies a minted leaf with (B3): no corpus, no side effect.
+  app.get('/agent/v1/whoami', agentAuth('ro'), (req, res) =>
+    ok(res, { name: req.agentName, scope: req.agentScope, reach: req.agentReach, named: req.agentNamed }),
   );
 
   // Unauthenticated: self-description (mcpo/Open WebUI consume this).
@@ -860,16 +902,66 @@ export function registerAgentRoutes(app: Express) {
   const AGENT_TABLE_OWNER = 'nos-agent';
   const validSlug = (s: string) => TABLE_SLUG.test(s) && !s.includes('..');
 
+  // B3 narrow reach = the share model, grants only (no tier ladder). The table
+  // is masked 'private' because a ShareCaller with no groups ranks guest, and
+  // the ladder would open every 'shared' table; grants and row ownership still
+  // apply. id is the principal, which never equals a bare user_id owner.
+  const narrowOf = (req: Request): ShareCaller | null =>
+    req.agentReach === 'narrow'
+      ? { principal: `agent:${req.agentName}` as Principal, id: `agent:${req.agentName}`, isAdmin: false, groups: [] }
+      : null;
+  const masked = (t: TableInfo) => ({ ...t, visibility: 'private' });
+  const narrowReads = (t: TableInfo, c: ShareCaller) =>
+    canReadTableAs(masked(t), c) || hasRowGrantFor(t.id, [c.principal]);
+  /** getTable; absent (404) to a narrow caller without a grant. */
+  const tableFor = (req: Request, res: Response): TableInfo | null => {
+    const t = getTable(req.params.slug);
+    const c = narrowOf(req);
+    if (!t || (c && !narrowReads(t, c))) {
+      fail(res, 404, 'unknown table');
+      return null;
+    }
+    return t;
+  };
+  /** A narrow row write, mirroring the human door: an unreadable row is
+   *  absent, a readable one needs a write grant, sharing changes are
+   *  owner-class, a new row needs table write. null = allowed. */
+  const narrowWriteRefusal = async (
+    req: Request,
+    t: TableInfo,
+    rowId: string | undefined,
+    opts: { patch?: boolean; mayCreate?: boolean } = {},
+  ): Promise<[number, string] | null> => {
+    const c = narrowOf(req);
+    if (!c) return null;
+    try {
+      const existing = rowId ? await storeFor(t.driver).getRow(t.id, rowId) : undefined;
+      if (existing) {
+        if (!canReadRowAs(masked(t), existing.sharing, c)) return [404, 'unknown row'];
+        if (!canWriteRowAs(t, existing.sharing, c)) return [403, 'no write access to this row'];
+        if (opts.patch && !canShareRowAs(t, existing.sharing, c)) return [403, 'only the row or table owner may change row sharing'];
+        return null;
+      }
+    } catch (e) {
+      return [400, e instanceof Error ? e.message : 'invalid row'];
+    }
+    if (canWriteTableAs(t, c)) return null;
+    return opts.mayCreate === false ? [404, 'unknown row'] : [403, 'no write access to this table'];
+  };
+
   // List every table for the agent surface (nOS face Tables sidebar enumeration).
   // Agent-bearer, RO scope: KEAP trusts the agent token; per-user RBAC is the
   // face's job. Admin actor = all tables regardless of owner/visibility.
-  app.get('/agent/v1/tables', agentAuth('ro'), (_req, res) => {
-    ok(res, listTables({ id: AGENT_TABLE_OWNER, isAdmin: true, groups: [] }));
+  // A narrow principal sees only the tables a grant (table or row) names.
+  app.get('/agent/v1/tables', agentAuth('ro'), (req, res) => {
+    const all = listTables({ id: AGENT_TABLE_OWNER, isAdmin: true, groups: [] });
+    const c = narrowOf(req);
+    ok(res, c ? all.filter((t) => narrowReads(t, c)) : all);
   });
 
   app.get('/agent/v1/tables/:slug', agentAuth('ro'), (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+    const t = tableFor(req, res);
+    if (!t) return;
     // The view block lives in the card frontmatter (like graph), not in
     // data_tables — so it has to be lifted here or the face BFF cannot see it
     // and the declaration reaches nothing. Absent → key omitted, and every
@@ -1004,8 +1096,8 @@ export function registerAgentRoutes(app: Express) {
   });
 
   app.get('/agent/v1/tables/:slug/rows', agentAuth('ro'), async (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+    const t = tableFor(req, res);
+    if (!t) return;
     try {
       // `expand` is honoured here now. It was hard-coded to [] while the
       // contract advertised it (listRowsQuerySchema, max 4), so a caller asking
@@ -1035,7 +1127,10 @@ export function registerAgentRoutes(app: Express) {
         expand,
       });
       if (!q.success) return fail(res, 400, q.error.issues[0]?.message ?? 'invalid query');
-      const { rows, nextCursor } = await storeFor(t.driver).listRows(t.id, q.data);
+      const page = await storeFor(t.driver).listRows(t.id, q.data);
+      const c = narrowOf(req);
+      const rows = c ? page.rows.filter((r) => canReadRowAs(masked(t), r.sharing, c)) : page.rows;
+      const { nextCursor } = page;
       // FLAT values — the seeder reads a top-level `slug` off each row — plus the
       // row's own id.
       //
@@ -1081,8 +1176,8 @@ export function registerAgentRoutes(app: Express) {
   });
 
   app.post('/agent/v1/tables/:slug/rows', agentAuth('rw'), async (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+    const t = tableFor(req, res);
+    if (!t) return;
     const values = (req.body ?? {}) as Record<string, unknown>;
     // Identity is the caller's `__id` (the key this door RETURNS) when present,
     // else the row's own `slug`. Without it a slug-less table was write-once:
@@ -1098,6 +1193,11 @@ export function registerAgentRoutes(app: Express) {
     if (shareErr) return fail(res, 400, shareErr);
     const rowSlug = typeof data.slug === 'string' && validSlug(data.slug) ? data.slug : undefined;
     const rowId = typeof bodyId === 'string' && bodyId ? bodyId : rowSlug;
+    const refused = await narrowWriteRefusal(req, t, rowId, {
+      patch: Boolean(patch),
+      mayCreate: !(cond.data.mode === 'update' || cond.data.ifMatch),
+    });
+    if (refused) return fail(res, ...refused);
     try {
       const row = await storeFor(t.driver).upsertRow(t.id, rowId, data, `agent:${req.agentName}`, {
         stamp: `agent:${req.agentName}` as Principal,
@@ -1116,11 +1216,13 @@ export function registerAgentRoutes(app: Express) {
   // One row by its __id — the tail of search -> get -> patch. By primary key:
   // the old 500-row scan 404'd every row past the newest page.
   app.get('/agent/v1/tables/:slug/rows/:rowId', agentAuth('ro'), async (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+    const t = tableFor(req, res);
+    if (!t) return;
     try {
       const row = await storeFor(t.driver).getRow(t.id, req.params.rowId);
       if (!row) return fail(res, 404, 'unknown row');
+      const c = narrowOf(req);
+      if (c && !canReadRowAs(masked(t), row.sharing, c)) return fail(res, 404, 'unknown row');
       ok(res, { ...row.values, __id: row.id, ...(row.sharing ? { __sharing: row.sharing } : {}) });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'query failed');
@@ -1136,8 +1238,8 @@ export function registerAgentRoutes(app: Express) {
   // PROJECTS them (graph.mode='rows'); an un-projected table has no row-objects,
   // so empty-because-unprojected is reported apart from empty-because-no-match.
   app.get('/agent/v1/tables/:slug/search', agentAuth('ro'), async (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+    const t = tableFor(req, res);
+    if (!t) return;
     const q = String(req.query.q ?? '').trim();
     if (!q) return fail(res, 400, 'q required');
     const limit = Math.min(Number(req.query.limit) || 20, MAX_LIMIT);
@@ -1161,7 +1263,17 @@ export function registerAgentRoutes(app: Express) {
         if (!o || typeof rowId !== 'string') return null;
         return { __id: rowId, title: o.title, score: Number((1 - n.distance).toFixed(4)) };
       })
-      .filter(Boolean);
+      .filter((r): r is NonNullable<typeof r> => r !== null);
+    // A row-only grantee gets only the rows it may read; a table grant reads all.
+    const c = narrowOf(req);
+    if (c && !canReadTableAs(masked(t), c)) {
+      const readable = [];
+      for (const r of results) {
+        const row = await storeFor(t.driver).getRow(t.id, r.__id);
+        if (row && canReadRowAs(masked(t), row.sharing, c)) readable.push(r);
+      }
+      return ok(res, { query: q, projected: true, threshold: DEFAULT_MAX_DISTANCE, results: readable });
+    }
     ok(res, { query: q, projected: true, threshold: DEFAULT_MAX_DISTANCE, results });
   });
 
@@ -1169,9 +1281,11 @@ export function registerAgentRoutes(app: Express) {
   // one row. A second claim on a HELD row is refused (409) so the loser backs
   // off. Advisory — gates the claim, not the write; TTL-stealable so a crashed
   // holder self-heals (KEAP_ROW_CLAIM_TTL_SEC, default 900).
-  app.post('/agent/v1/tables/:slug/rows/:rowId/claim', agentAuth('rw'), (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+  app.post('/agent/v1/tables/:slug/rows/:rowId/claim', agentAuth('rw'), async (req, res) => {
+    const t = tableFor(req, res);
+    if (!t) return;
+    const refused = await narrowWriteRefusal(req, t, req.params.rowId);
+    if (refused) return fail(res, ...refused);
     const holder = `agent:${req.agentName}`;
     const ttlMs = Number(process.env.KEAP_ROW_CLAIM_TTL_SEC || 900) * 1000;
     const c = claimRow(t.id, req.params.rowId, holder, Date.now(), ttlMs);
@@ -1181,9 +1295,11 @@ export function registerAgentRoutes(app: Express) {
     ok(res, { table: t.id, row: req.params.rowId, holder, expiresAt: c.expiresAt });
   });
 
-  app.post('/agent/v1/tables/:slug/rows/:rowId/release', agentAuth('rw'), (req, res) => {
-    const t = getTable(req.params.slug);
-    if (!t) return fail(res, 404, 'unknown table');
+  app.post('/agent/v1/tables/:slug/rows/:rowId/release', agentAuth('rw'), async (req, res) => {
+    const t = tableFor(req, res);
+    if (!t) return;
+    const refused = await narrowWriteRefusal(req, t, req.params.rowId);
+    if (refused) return fail(res, ...refused);
     const released = releaseRow(t.id, req.params.rowId, `agent:${req.agentName}`);
     ok(res, { table: t.id, row: req.params.rowId, released });
   });
@@ -1788,6 +1904,12 @@ const OPENAPI_SPEC = {
       'Knowledge Explorer and Preserver — agent-facing knowledge surface. Bearer auth (read or read/write service token). Responses use a {success, data|error} envelope and are budgeted to fit AgentKit’s 16 KiB tool-response cap.',
   },
   paths: {
+    '/agent/v1/whoami': {
+      get: {
+        summary: 'Who this bearer is: {name, scope, reach, named}',
+        description: 'named=true when the name comes from the KEAP_AGENT_PRINCIPALS registry; false = a shared token and a self-asserted X-Keap-Agent.',
+      },
+    },
     '/agent/v1/health': {
       get: {
         summary: 'Liveness; corpus stats, database id and cortex binding with the RO bearer',
