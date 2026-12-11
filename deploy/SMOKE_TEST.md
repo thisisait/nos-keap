@@ -138,7 +138,7 @@ curl -s -X POST -H "Authorization: Bearer $RW" -H 'content-type: application/jso
 node deploy/smoke-okf-roundtrip.mjs   # SOURCE=… TARGET=… env-overridable
 # expected: import {queued:N, errors:[]} → approve N → "OK: N card(s) identical"
 # re-import the same bundle → {queued:0, skippedIdentical:N} (id+content_hash dedupe)
-# Bundle layout objects/<type>/<slug>-<id8>.md is OKF v0.1 conformant
+# Bundle layout objects/<type>/<slug>-<idhash>.md is OKF v0.1 conformant
 # (only required key: type) — readable by the openknowledge CLI.
 ```
 

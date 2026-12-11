@@ -1,7 +1,7 @@
 /**
  * OKF bundle export/import (ROADMAP S3) — knowledge objects as an Open
- * Knowledge Format directory: `objects/<type>/<slug>-<id8>.md` with YAML
- * frontmatter, zipped.
+ * Knowledge Format directory: `objects/<type>/<slug>-<idhash>.md` (idhash =
+ * sha1 of the FULL id, 12 hex: ids share prefixes) with YAML frontmatter, zipped.
  *
  * Conformance (github.com/GoogleCloudPlatform/knowledge-catalog/okf, v0.1):
  * the ONLY required field is `type`; `title`, `description`, `resource`,
@@ -75,12 +75,14 @@ export function exportBundle(userId: string, seeAll: boolean): Uint8Array {
     fm.keap = keap;
     const md = `---\n${YAML.stringify(fm).trimEnd()}\n---\n\n${o.body ?? ''}\n`;
     const safeType = slugify(o.type) || 'note';
-    files[`objects/${safeType}/${slugify(o.title)}-${o.id.slice(0, 8)}.md`] = strToU8(md);
+    const idHash = crypto.createHash('sha1').update(o.id).digest('hex').slice(0, 12);
+    files[`objects/${safeType}/${slugify(o.title)}-${idHash}.md`] = strToU8(md);
   }
+  const written = Object.keys(files).length;
   files['README.md'] = strToU8(
     '# KEAP knowledge bundle (Open Knowledge Format)\n\n' +
-      `Exported ${objects.length} knowledge object(s) from the nOS cortex.\n` +
-      'Layout: objects/<type>/<slug>-<id8>.md — YAML frontmatter per OKF v0.1 ' +
+      `Exported ${written} knowledge object(s) from the nOS cortex.\n` +
+      'Layout: objects/<type>/<slug>-<idhash>.md — YAML frontmatter per OKF v0.1 ' +
       '(only required key: `type`); KEAP provenance nests under `keap:`.\n',
   );
   return zipSync(files, { level: 6 });
