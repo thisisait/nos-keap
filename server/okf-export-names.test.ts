@@ -20,7 +20,7 @@ beforeAll(async () => {
   db = await import('./db');
   await db.initDb();
   okf = await import('./okf');
-  for (const id of ['table-hosting-1', 'table-hosting-2', 'table-hosting-3']) {
+  for (const id of ['fsm:m-hosting-1', 'fsm:m-hosting-2', 'fsm:m-hosting-3']) {
     db.saveObject('alice', { id, type: 'row', title: 'Hosting', tags: [], links: [], visibility: 'private' } as never);
   }
 });
