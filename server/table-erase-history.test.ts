@@ -62,6 +62,13 @@ function ftsHits(text: string): number {
   ).c;
 }
 
+/** Every file in the data dir (db, -wal, -shm) whose raw bytes hold `text`. */
+function filesHolding(text: string): string[] {
+  return fs
+    .readdirSync(TMP)
+    .filter((f) => fs.statSync(path.join(TMP, f)).isFile() && fs.readFileSync(path.join(TMP, f)).includes(text));
+}
+
 /** insert → update through the agent door, exactly as a mirror writes. */
 async function writeTwice(table: string, row: string) {
   expect((await call(AGENT, 'POST', `/agent/v1/tables/${table}/rows`, { __id: row, title: 'Ballot', opinion: 'zelenomodra' })).status).toBe(200);
@@ -129,6 +136,10 @@ describe('a table that declares history.onDelete erase', () => {
     // The declaration is readable back, not only accepted.
     expect((created.data as { schema: { history?: unknown } }).schema.history).toEqual({ onDelete: 'erase' });
 
+    // Bytes, not rows: no file in the data dir (db, -wal, -shm) still holds
+    // either value the row ever carried.
+    expect(filesHolding('zelenomodra')).toEqual([]);
+    expect(filesHolding('oranzovocerna')).toEqual([]);
     expect(dbm.getObject(objId)).toBeFalsy();
     expect(ftsHits('oranzovocerna'), 'the row text is still in the search index').toBe(0);
     if (dbm.vectorSearchAvailable()) {
@@ -146,6 +157,8 @@ describe('a default table (no history block)', () => {
     const entries = (await call(ROOT, 'GET', '/api/tables/journal/rows/j1/history')).data as HistoryEntry[];
     expect(entries.map((e) => e.op)).toEqual(['delete', 'update', 'insert']);
     expect(entries[1].values).toMatchObject({ opinion: 'oranzovocerna' });
+    // Control for the byte scan above: kept history IS visible to it.
+    expect(filesHolding('oranzovocerna').length).toBeGreaterThan(0);
   });
 });
 
@@ -167,6 +180,15 @@ describe('the option rides the reconcile', () => {
     await writeTwice('journal', 'j2');
     expect((await call(ROOT, 'DELETE', '/api/tables/journal/rows/j2')).status).toBe(200);
     expect(historyRows('journal', 'j2')).toEqual([{ op: 'delete', data: null, actor: 'root' }]);
+
+    // A typo is refused, never read as 'keep'.
+    for (const history of [{}, { onDelte: 'keep' }]) {
+      const typo = await call(AGENT, 'POST', '/agent/v1/tables', { slug: 'journal', title: 'Journal', columns: COLUMNS, history });
+      expect(typo.status, JSON.stringify(history)).toBe(400);
+    }
+    expect(dbm.getDb().prepare("SELECT schema_json FROM data_tables WHERE id = 'journal'").get()).toMatchObject({
+      schema_json: expect.stringContaining('"erase"'),
+    });
 
     // ...and it switches back only when said so.
     const off = await call(AGENT, 'POST', '/agent/v1/tables', {

@@ -277,26 +277,36 @@ schema: { columns: [...], history?: { onDelete: 'keep' | 'erase' } }  // absent 
   in `table_row_history`; the delete appends `op: 'delete', data: NULL`. An
   accounting journal keeps its lineage.
 - **`erase`**: for personal data. In one `deleteRow` (the human
-  `DELETE /api/tables/:id/rows/:rowId` and hippocampus `/v1/forget` both call
-  it) the row's earlier history copies are deleted and exactly one tombstone
+  `DELETE /api/tables/:id/rows/:rowId` and hippocampus `/v1/forget` with
+  `cascade: 'redact_events'` both call it; `/agent/v1` has no row delete) the
+  row's earlier history copies are deleted and exactly one tombstone
   stays: `op: 'delete'`, `values: null`, `actor`, `at`. The same call removes:
   the row's outgoing `table_row_refs`; its projected knowledge object
   (`graph.mode: 'rows'`); that object's vector, `topic_assignments`,
   `relations`, `lint_findings` and `recent_activity` rows; and its text in
   `corpus_fts`, which is rebuilt and `optimize`d at once instead of at the
   next search. `secure_delete` is on for the call, and the WAL is checkpointed
-  with TRUNCATE.
+  with TRUNCATE. Measured in `server/table-erase-history.test.ts`: after the
+  delete no file in the data dir (db, -wal, -shm) holds either value the row
+  ever carried; without the two pragmas the WAL still did.
 
 **Declaring it.** On the agent door `history` is a top-level key beside
 `columns`/`graph`/`view`, and it lands in the schema. On the human door it goes
 inside `schema` (create, or PATCH `schema`). A reconcile treats it as an
 options-only change: no stored value is touched, so it is accepted. If a
 re-declaration leaves it out, the prior value is kept; switching back takes an
-explicit `onDelete: 'keep'`. `rustfs` refuses `erase` at create and at
+explicit `onDelete: 'keep'`. The block is strict and `onDelete` is required,
+so a typo is a 400, never a silent `keep`. `rustfs` refuses `erase` at create and at
 reconcile, because a versioned bucket's delete only adds a marker and every
 prior version stays readable.
 
 **What it does not reach** (stated, not built):
+- A live row's earlier values: history keeps every update until the row is
+  deleted, so an edit that removes personal data leaves the old value there.
+- Failure after commit: the row and its history go in one transaction; the
+  derived-copy cleanup, FTS rebuild and checkpoint run after it. If one of
+  those throws, the door answers 400 for a delete that already happened, and a
+  retry 404s.
 - Rows deleted *before* the flag was set: their history copies stay, and no
   door reaches them, since a delete of a missing row is a 404.
 - Copies already outside the live DB: backups and DB-file snapshots, earlier
