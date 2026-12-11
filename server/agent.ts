@@ -32,11 +32,12 @@ import { allNodes } from './taxonomy';
 import { normalizeAndSaveCapture, parseEnvelope } from './intake';
 import { syncAllFs, syncMapping, fsSyncStatus, USER_FILES_DIR } from './fs-sync';
 import { scheduleTopicRecluster, clusterTopics } from './topics';
-import { assertRowProjectionAllowed, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
+import { assertRowProjectionAllowed, TableExistsError, claimRow, getTable, listTables, referencesTo, releaseRow, storeFor, updateTableSchema, updateTableSharing, updateTableSharingBy, sharingChangeOf } from './tables';
 import { extractRowSharing, sharedWithSchema, type Principal } from '../shared/contracts/visibility';
 import {
   createTableRequestSchema,
   graphMetaSchema,
+  listRowsQuerySchema,
   tableSchemaSchema,
   viewMetaSchema,
   validateViewMeta,
@@ -928,7 +929,10 @@ export function registerAgentRoutes(app: Express) {
         if (b.graph !== undefined) {
           const g = graphMetaSchema.safeParse(b.graph);
           if (!g.success) return fail(res, 400, g.error.issues[0]?.message ?? 'invalid graph');
-          assertRowProjectionAllowed(existing.rowCount, g.data);
+          // The cap guards turning projection ON. A table already projecting
+          // rows that grew past it must still reconcile, or every converge 409s.
+          const stored = db.getObject(`table-${existing.id}`)?.frontmatter?.graph as GraphMeta | undefined;
+          if (stored?.mode !== 'rows') assertRowProjectionAllowed(existing.rowCount, g.data);
           graph = g.data;
         }
         return ok(res, { ...existing, ...updateTableSchema(existing, cols.data, view, anchors, graph) });
@@ -967,6 +971,8 @@ export function registerAgentRoutes(app: Express) {
       const t = await storeFor(parsed.data.driver).createTable(AGENT_TABLE_OWNER, { ...parsed.data, id: slug });
       ok(res, t);
     } catch (e) {
+      // Only a concurrent create reaches this (an existing slug reconciles above).
+      if (e instanceof TableExistsError) return fail(res, 409, e.message);
       fail(res, 400, e instanceof Error ? e.message : 'create failed');
     }
   });
@@ -1002,7 +1008,25 @@ export function registerAgentRoutes(app: Express) {
         .map((x) => x.trim())
         .filter(Boolean)
         .slice(0, 4);
-      const { rows } = await storeFor(t.driver).listRows(t.id, { filter: [], limit: 500, expand });
+      // Same query names as the human door. limit defaults to 500 (not the
+      // contract's 50): bare callers (the seeder, the face BFF) read one page.
+      let filter: unknown = [];
+      try {
+        filter = req.query.filter ? JSON.parse(String(req.query.filter)) : [];
+      } catch {
+        return fail(res, 400, 'filter must be JSON');
+      }
+      const q = listRowsQuerySchema.safeParse({
+        filter,
+        sort: req.query.sort_column
+          ? { column: String(req.query.sort_column), dir: req.query.sort_dir === 'desc' ? 'desc' : 'asc' }
+          : undefined,
+        cursor: req.query.cursor ? String(req.query.cursor) : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : 500,
+        expand,
+      });
+      if (!q.success) return fail(res, 400, q.error.issues[0]?.message ?? 'invalid query');
+      const { rows, nextCursor } = await storeFor(t.driver).listRows(t.id, q.data);
       // FLAT values — the seeder reads a top-level `slug` off each row — plus the
       // row's own id.
       //
@@ -1020,7 +1044,10 @@ export function registerAgentRoutes(app: Express) {
       // `__id` follows the convention rowRef already set with `<col>__display`,
       // and it is spread LAST on purpose: a column literally named `__id` must
       // not shadow the row's real identity.
-      ok(res, { rows: rows.map((r) => ({ ...r.values, __id: r.id, ...(r.sharing ? { __sharing: r.sharing } : {}) })) });
+      ok(res, {
+        rows: rows.map((r) => ({ ...r.values, __id: r.id, ...(r.sharing ? { __sharing: r.sharing } : {}) })),
+        ...(nextCursor ? { nextCursor } : {}),
+      });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'query failed');
     }
@@ -1072,17 +1099,13 @@ export function registerAgentRoutes(app: Express) {
     }
   });
 
-  // One row by its __id — the tail of search -> get -> patch. The store has no
-  // getRow (that would bind every driver), and the row cap is 500, so a scoped
-  // scan is cheap and driver-agnostic.
-  // ponytail: O(rows) find, <= ROW_OBJECT_CAP; add a store getRow if a driver
-  // ever holds an unbounded table.
+  // One row by its __id — the tail of search -> get -> patch. By primary key:
+  // the old 500-row scan 404'd every row past the newest page.
   app.get('/agent/v1/tables/:slug/rows/:rowId', agentAuth('ro'), async (req, res) => {
     const t = getTable(req.params.slug);
     if (!t) return fail(res, 404, 'unknown table');
     try {
-      const { rows } = await storeFor(t.driver).listRows(t.id, { filter: [], limit: 500, expand: [] });
-      const row = rows.find((r) => r.id === req.params.rowId);
+      const row = await storeFor(t.driver).getRow(t.id, req.params.rowId);
       if (!row) return fail(res, 404, 'unknown row');
       ok(res, { ...row.values, __id: row.id, ...(row.sharing ? { __sharing: row.sharing } : {}) });
     } catch (e) {
@@ -2256,7 +2279,7 @@ const OPENAPI_SPEC = {
     '/agent/v1/tables/{slug}/rows': {
       get: {
         summary:
-          'List rows (filter/sort/cursor/limit, expand resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by.',
+          'List rows. Query: filter (JSON RowFilter[]), sort_column, sort_dir (asc|desc), cursor, limit (default and max 500), expand (comma list, max 4; resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by. nextCursor is present when another page exists.',
         parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
       post: {

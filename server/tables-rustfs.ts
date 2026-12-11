@@ -28,6 +28,7 @@ import {
   mapTable,
   mergeRowSharing,
   syncCard,
+  TableExistsError,
 } from './tables';
 import {
   type TableInfo,
@@ -128,7 +129,7 @@ interface StoredRow {
   sharing?: import('../shared/contracts/visibility').RowSharing;
 }
 
-async function getRow(tableId: string, rowId: string): Promise<StoredRow | null> {
+async function readRow(tableId: string, rowId: string): Promise<StoredRow | null> {
   const res = await s3('GET', `tables/${tableId}/rows/${rowId}.json`);
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`rustfs get failed (${res.status})`);
@@ -145,7 +146,7 @@ async function fetchRows(tableId: string, keys: string[]): Promise<TableRow[]> {
   for (let i = 0; i < keys.length; i += BATCH) {
     const chunk = await Promise.all(
       keys.slice(i, i + BATCH).map(async (k) => {
-        const r = await getRow(tableId, rowIdOfKey(k));
+        const r = await readRow(tableId, rowIdOfKey(k));
         return r ? { id: rowIdOfKey(k), ...r } : null;
       }),
     );
@@ -216,6 +217,8 @@ export const rustfsStore: TableStore = {
     if (!this.available()) throw new Error('rustfs driver not configured (KEAP_RUSTFS_*)');
     await ensureBucket();
     const id = req.id ?? crypto.randomUUID();
+    // Synchronous check + INSERT: no await between them, so no race in-process.
+    if (getTable(id)) throw new TableExistsError(id);
     db.getDb()
       .prepare(
         `INSERT INTO data_tables (id, user_id, title, description, driver, schema_json, visibility)
@@ -272,6 +275,13 @@ export const rustfsStore: TableStore = {
     };
   },
 
+  // ponytail: not exercised against a real bucket in the suite (no RustFS in CI).
+  async getRow(id, rowId) {
+    const rid = assertRowId(rowId);
+    const r = await readRow(id, rid);
+    return r ? { id: rid, ...r } : undefined;
+  },
+
   async upsertRow(id, rowId, values, actor, rowSharing) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
@@ -279,7 +289,7 @@ export const rustfsStore: TableStore = {
     // Driver-level guard: the id becomes an S3 object key parsed as a URL, so
     // an unchecked `..`/`%` id writes outside this table's key space.
     const rid = rowId ? assertRowId(rowId) : crypto.randomUUID();
-    const existing = await getRow(id, rid);
+    const existing = await readRow(id, rid);
     // Same null-deletes-the-cell law as the libsql driver's merge.
     const merged: Record<string, unknown> = existing ? { ...existing.values, ...values } : { ...values };
     for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];

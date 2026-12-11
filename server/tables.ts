@@ -61,6 +61,9 @@ export interface TableStore {
   createTable(ownerId: string, req: CreateTableRequest): Promise<TableInfo>;
   dropTable(id: string): Promise<void>;
   listRows(id: string, q: ListRowsQuery): Promise<{ rows: TableRow[]; nextCursor?: string }>;
+  /** One row by primary key — the doors' existence/sharing check. A scan of
+   *  the first page missed every row past it (review 2026-12-11). */
+  getRow(id: string, rowId: string): Promise<TableRow | undefined>;
   upsertRow(
     id: string,
     rowId: string | undefined,
@@ -546,6 +549,14 @@ function readAllRows(tableId: string): TableRow[] {
   ).map(mapRow);
 }
 
+/** A create named an id that is already taken. The route decides who may
+ *  learn the id; the driver never puts it in the message. */
+export class TableExistsError extends Error {
+  constructor(readonly id: string) {
+    super('a table with this id already exists');
+  }
+}
+
 /** Enable-time guard for `mode: 'rows'`. Throws rather than truncating. */
 export function assertRowProjectionAllowed(rowCount: number, graph?: GraphMeta): void {
   if (graph?.mode !== 'rows') return;
@@ -868,6 +879,7 @@ const libsqlStore: TableStore = {
 
   async createTable(ownerId, req) {
     const id = req.id ?? crypto.randomUUID();
+    if (getTable(id)) throw new TableExistsError(id);
     db.getDb()
       .prepare(
         `INSERT INTO data_tables (id, user_id, title, description, driver, schema_json, visibility, shared_with)
@@ -918,6 +930,14 @@ const libsqlStore: TableStore = {
       rows: page,
       nextCursor: rows.length > q.limit ? String(offset + q.limit) : undefined,
     };
+  },
+
+  async getRow(id, rowId) {
+    const r = db
+      .getDb()
+      .prepare('SELECT * FROM table_rows WHERE table_id = ? AND row_id = ?')
+      .get(id, assertRowId(rowId)) as TableRowDbRow | undefined;
+    return r ? mapRow(r) : undefined;
   },
 
   async upsertRow(id, rowId, values, actor, rowSharing) {

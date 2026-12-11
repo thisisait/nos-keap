@@ -43,6 +43,7 @@ import {
   storeFor,
   listDrivers,
   assertRowId,
+  TableExistsError,
 } from './tables';
 import {
   tierRank,
@@ -570,12 +571,10 @@ export function registerApiRoutes(app: Express) {
     }
     return t;
   };
-  /** Fetch one row's stored sharing (driver-agnostic scan, <= 500 rows —
-   *  the same law the agent get-row route uses). */
-  const rowByld = async (t: NonNullable<ReturnType<typeof tableForRead>>, rowId: string) => {
-    const { rows } = await storeFor(t.driver).listRows(t.id, { filter: [], limit: 500, expand: [] });
-    return rows.find((r) => r.id === rowId);
-  };
+  /** One row by primary key. It was a scan of the newest 500 rows, so every
+   *  older row skipped its own sharing check (review 2026-12-11). */
+  const rowByld = (t: NonNullable<ReturnType<typeof tableForRead>>, rowId: string) =>
+    storeFor(t.driver).getRow(t.id, rowId);
 
   app.get('/api/tables', (req, res) => ok(res, listTables(req.user)));
 
@@ -598,6 +597,12 @@ export function registerApiRoutes(app: Express) {
       const t = await storeFor(parsed.data.driver).createTable(req.user.id, parsed.data);
       ok(res, t);
     } catch (e) {
+      if (e instanceof TableExistsError) {
+        // 409 either way; only a caller who may read the table learns its id back.
+        const taken = getTable(e.id);
+        const data = taken && canReadTableAs(taken, callerOf(req)) ? { id: e.id } : undefined;
+        return res.status(409).json({ success: false, error: e.message, data });
+      }
       fail(res, 400, e instanceof Error ? e.message : 'create failed');
     }
   });
@@ -615,8 +620,8 @@ export function registerApiRoutes(app: Express) {
     // marker written by the code that attempted the work: the shape this estate
     // keeps paying for. A reader must be able to see what a writer claims.
     // Absent → key omitted, and every existing consumer is byte-identical.
-    const view = db.getObject(`table-${t.id}`)?.frontmatter?.view;
-    ok(res, view ? { ...t, view } : t);
+    const fm = db.getObject(`table-${t.id}`)?.frontmatter;
+    ok(res, { ...t, ...(fm?.view ? { view: fm.view } : {}), ...(fm?.graph ? { graph: fm.graph } : {}) });
   });
 
   // Change a table's DECLARATION (owner/admin): its share scope, its column
@@ -772,7 +777,11 @@ export function registerApiRoutes(app: Express) {
     try {
       const rid = assertRowId(req.params.rowId);
       const row = await rowByld(t, rid);
-      if (row && !canReadRowAs(t, row.sharing, callerOf(req))) return fail(res, 404, 'unknown row');
+      const c = callerOf(req);
+      // An absent (deleted) row has no sharing left to check, so its history is
+      // the table owner's or an admin's — anyone else gets the unknown-row 404.
+      const allowed = row ? canReadRowAs(t, row.sharing, c) : c.isAdmin || t.ownerId === c.id;
+      if (!allowed) return fail(res, 404, 'unknown row');
       ok(res, await storeFor(t.driver).rowHistory(t.id, rid, Math.min(Number(req.query.limit) || 50, 200)));
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'history failed');
@@ -783,6 +792,8 @@ export function registerApiRoutes(app: Express) {
   app.post('/api/tables/:id/aggregate', async (req, res) => {
     const t = tableForRead(req, res);
     if (!t) return;
+    // A row grant opens rows, not the table's totals.
+    if (!canReadTableAs(t, callerOf(req))) return fail(res, 403, 'aggregate needs read access to the table');
     if (!t.capabilities.aggregate) return fail(res, 400, 'driver cannot aggregate');
     const parsed = aggregateQuerySchema.safeParse(req.body ?? {});
     if (!parsed.success) return fail(res, 400, parsed.error.issues[0]?.message ?? 'invalid aggregate query');
