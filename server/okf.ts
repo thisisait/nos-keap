@@ -17,6 +17,9 @@
  * approval materializes an identical card (that is what makes the
  * export → import → approve roundtrip identity-preserving). Dedupe: a card
  * whose id already exists with the same content hash is skipped.
+ *
+ * Table cards and projected rows ('table-' ids) are derived from their table,
+ * so export leaves them out and import skips them before saving a capture.
  */
 import crypto from 'node:crypto';
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
@@ -24,6 +27,7 @@ import YAML from 'yaml';
 import * as db from './db';
 import { normalizeAndSaveCapture } from './intake';
 import { propose } from './promotions';
+import { isReservedObjectId } from './objects';
 
 /** Canonical content hash — the dedupe key next to id. */
 export function objectContentHash(o: {
@@ -58,6 +62,7 @@ export function exportBundle(userId: string, seeAll: boolean): Uint8Array {
   const files: Record<string, Uint8Array> = {};
   const objects = db.getObjects(userId, seeAll);
   for (const o of objects) {
+    if (isReservedObjectId(o.id)) continue;
     const fm: Record<string, unknown> = { type: o.type };
     if (o.title) fm.title = o.title;
     if (o.description) fm.description = o.description;
@@ -94,11 +99,13 @@ export interface ImportReport {
   files: number;
   queued: number;
   skippedIdentical: number;
+  /** 'table-' objects in a bundle exported before they were left out. */
+  skippedDerived: number;
   errors: Array<{ file: string; error: string }>;
 }
 
 export function importBundle(zip: Uint8Array, importedBy: string): ImportReport {
-  const report: ImportReport = { files: 0, queued: 0, skippedIdentical: 0, errors: [] };
+  const report: ImportReport = { files: 0, queued: 0, skippedIdentical: 0, skippedDerived: 0, errors: [] };
   let entries: Record<string, Uint8Array>;
   try {
     entries = unzipSync(zip);
@@ -124,6 +131,10 @@ export function importBundle(zip: Uint8Array, importedBy: string): ImportReport 
         resource: fm.resource ? String(fm.resource) : undefined,
         tags: Array.isArray(fm.tags) ? fm.tags.map(String) : undefined,
       };
+      if (draft.id && isReservedObjectId(draft.id)) {
+        report.skippedDerived++;
+        continue;
+      }
       // Dedupe: same id + same content -> nothing to do.
       if (draft.id) {
         const existing = db.getObject(draft.id);
