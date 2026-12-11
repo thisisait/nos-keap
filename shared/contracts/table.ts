@@ -131,9 +131,23 @@ export function validateColumnConcepts(
 }
 
 
+/**
+ * What a row delete does to the row's history. ABSENT = 'keep' (today: every
+ * insert/update copy stays) — an accounting journal must keep its lineage.
+ * 'erase' is for personal data: the delete removes the earlier copies and the
+ * row's derived copies and leaves ONE tombstone (op, actor, time, no data).
+ * libsql only. Reach and limits: docs/specs/table-graph-metadata-spec.md §8.
+ */
+export const tableHistorySchema = z.object({
+  onDelete: z.enum(['keep', 'erase']).default('keep'),
+});
+export type TableHistory = z.infer<typeof tableHistorySchema>;
+
 export const tableSchemaSchema = z
   .object({
     columns: z.array(columnDefSchema).min(1).max(120),
+    /** Optional so every stored schema_json stays valid byte-for-byte. */
+    history: tableHistorySchema.optional(),
   })
   .superRefine((val, ctx) => {
 
@@ -533,6 +547,14 @@ export function validateViewMeta(
   return errors;
 }
 
+/** Only libsql can erase: a rustfs bucket is versioned, so its delete is a
+ *  marker and every prior version stays readable. Refused, never pretended. */
+export function historyDriverError(driver: string, history?: { onDelete?: string }): string | null {
+  return history?.onDelete === 'erase' && driver !== 'libsql'
+    ? `history.onDelete 'erase' needs the libsql driver; ${driver} keeps prior versions`
+    : null;
+}
+
 export const createTableRequestSchema = z
   .object({
     id: z.string().uuid().optional(),
@@ -552,6 +574,10 @@ export const createTableRequestSchema = z
     view: viewMetaSchema.optional(),
   })
   .superRefine((val, ctx) => {
+    const historyError = historyDriverError(val.driver, val.schema.history);
+    if (historyError) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: historyError, path: ['schema', 'history'] });
+    }
     if (val.view) {
       for (const message of validateViewMeta(val.view, val.schema.columns)) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: ['view'] });

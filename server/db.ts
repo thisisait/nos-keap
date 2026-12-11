@@ -1648,6 +1648,19 @@ export function upsertEmbeddings(
   return items.length;
 }
 
+/** Rows DERIVED from an object, keyed by its id — what an erasure must reach
+ *  beyond the object itself (a lint message quotes its title, a relation's
+ *  justification may quote its body). Ids only in topic_assignments/activity,
+ *  but an idColumn-keyed id can itself be content. */
+export function eraseObjectTraces(id: string): void {
+  const d = getDb();
+  if (vectorsOk) d.prepare("DELETE FROM embeddings WHERE kind = 'object' AND ref_id = ?").run(id);
+  d.prepare('DELETE FROM topic_assignments WHERE object_id = ?').run(id);
+  d.prepare('DELETE FROM relations WHERE from_ref = ? OR to_ref = ?').run(id, id);
+  d.prepare('DELETE FROM lint_findings WHERE ref_id = ?').run(id);
+  d.prepare('DELETE FROM recent_activity WHERE item_id = ?').run(id);
+}
+
 /** Drop vectors whose source row no longer exists (deleted capture/note). */
 export function pruneEmbeddings(kind: EmbeddingKind, liveIds: Set<string>): number {
   if (!vectorsOk) return 0;

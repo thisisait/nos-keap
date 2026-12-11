@@ -50,7 +50,8 @@ export function markCorpusDirty(): void {
   corpusDirty = true;
 }
 
-function ensureCorpusFts(): void {
+/** Exported for the row erase, which cannot wait for the next search. */
+export function ensureCorpusFts(): void {
   if (!corpusDirty) return;
   db.rebuildCorpusFts(allSources());
   corpusDirty = false;

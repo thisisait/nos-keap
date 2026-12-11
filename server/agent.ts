@@ -883,7 +883,9 @@ export function registerAgentRoutes(app: Express) {
     // Reconcile is additive-and-relabel only; see tables.ts updateTableSchema.
     const existing = getTable(slug);
     if (existing) {
-      const cols = tableSchemaSchema.safeParse({ columns: b.columns });
+      // `history` is top-level on this door (like graph/view) and lands in the
+      // schema; absent → updateTableSchema keeps the prior block.
+      const cols = tableSchemaSchema.safeParse({ columns: b.columns, history: b.history });
       if (!cols.success) return fail(res, 400, cols.error.issues[0]?.message ?? 'invalid columns');
       // A re-declared view block rides the reconcile too, validated against the
       // columns being reconciled TO — not the ones on disk, which are about to
@@ -941,7 +943,7 @@ export function registerAgentRoutes(app: Express) {
       title: b.title,
       description: b.description,
       driver: b.driver,
-      schema: { columns: b.columns },
+      schema: { columns: b.columns, history: b.history },
       anchors: b.anchors,
       visibility: b.visibility,
       // S2⁶ graph-render metadata — forwarded so the nOS face seeder can declare
