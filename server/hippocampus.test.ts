@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -354,5 +354,37 @@ describe('order', () => {
     }
     const r = await call(`/hippocampus/v1/events?scope=${encodeURIComponent(scope)}&limit=200`);
     expect(r.body.items.map((e: { content: { text: string } }) => e.content.text)).toEqual([...texts].reverse());
+  });
+
+  it('forget confirm_all over two pages deletes every row once, a row rewritten mid-walk included (KF7)', async () => {
+    // Rows stamped by a clock that ran ahead: the default walk keys on updated_at,
+    // so the rewrite drops row 550 behind its cursor. order=stable keys on created_at.
+    const scope = 'agent:alice/kf7';
+    const db = await import('./db');
+    const ins = db.getDb().prepare('INSERT INTO table_rows (table_id, row_id, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)');
+    db.getDb().transaction(() => {
+      for (let i = 0; i < 600; i++) {
+        const values = { agent: 'alice', scope, modality: 'observation', text: `kf7 ${i}`, idempotency_key: `kf7:${i}` };
+        ins.run('engram', `kf7_${String(i).padStart(4, '0')}`, JSON.stringify(values), 1000 + i, 4_000_000_000 + i, 'agent:alice');
+      }
+    })();
+    const store = tables.storeFor('libsql');
+    const list = store.listRows.bind(store);
+    let pages = 0;
+    const spy = vi.spyOn(store, 'listRows').mockImplementation(async (id, q) => {
+      const page = await list(id, q);
+      if (++pages === 1) await store.upsertRow('engram', 'kf7_0550', { text: 'kf7 550 rewritten' }, 'agent:alice');
+      return page;
+    });
+    try {
+      const r = await call('/hippocampus/v1/forget', { json: { scope, selector: {}, confirm_all: true, cascade: 'redact_events' } });
+      expect(r.status).toBe(200);
+      expect(pages).toBeGreaterThan(1);
+      expect(r.body.deleted.events).toBe(600);
+    } finally {
+      spy.mockRestore();
+    }
+    const left = db.getDb().prepare("SELECT COUNT(*) AS n FROM table_rows WHERE table_id = 'engram' AND row_id LIKE 'kf7_%'").get() as { n: number };
+    expect(left.n).toBe(0);
   });
 });

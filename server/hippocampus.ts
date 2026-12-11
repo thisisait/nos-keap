@@ -94,7 +94,11 @@ function eventId(now = Date.now()): string {
   return `evt_${now.toString(16).padStart(12, '0')}${seq.toString(16).padStart(4, '0')}${crypto.randomBytes(4).toString('hex')}`;
 }
 
-/** Every row of `agent` matching `filter`, newest first, paging through the store. */
+/**
+ * Every row of `agent` matching `filter`, newest first, paging through the store.
+ * order=stable (KF4): forget deletes exactly what this returns, so a row rewritten
+ * mid-walk must be read once. Stable on rustfs refuses a filter: engram is libsql.
+ */
 async function rowsOf(t: TableInfo, agent: string, filter: RowFilter[], max = Infinity): Promise<TableRow[]> {
   const store = storeFor(t.driver);
   const out: TableRow[] = [];
@@ -102,6 +106,7 @@ async function rowsOf(t: TableInfo, agent: string, filter: RowFilter[], max = In
   do {
     const page = await store.listRows(t.id, {
       filter: [{ column: 'agent', op: 'eq', value: agent }, ...filter],
+      order: 'stable',
       limit: Math.min(PAGE, max - out.length) || 1,
       cursor,
       expand: [],
@@ -109,7 +114,7 @@ async function rowsOf(t: TableInfo, agent: string, filter: RowFilter[], max = In
     out.push(...page.rows);
     cursor = page.nextCursor;
   } while (cursor && out.length < max);
-  // A row rewritten mid-walk may come back once more (the walk never skips): keep the newest read.
+  // Belt and braces: one row per id, the last read kept.
   return [...new Map(out.map((r) => [r.id, r])).values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 }
 
