@@ -2299,7 +2299,7 @@ const OPENAPI_SPEC = {
     '/agent/v1/tables/{slug}/rows': {
       get: {
         summary:
-          'List rows. Query: filter (JSON RowFilter[]), sort_column, sort_dir (asc|desc), order (stable), cursor, limit (default and max 500), expand (comma list, max 4; resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by. nextCursor is always present: pass it back as cursor (with the same order), null on the last page. The default order is newest first, for display: a row rewritten after it was read comes back, and a row written mid-walk can be missed. To walk a table use order=stable (not with sort_column): oldest first by creation, every row present for the whole walk exactly once, a row inserted mid-walk at most once.',
+          'List rows. Query: filter (JSON RowFilter[]), sort_column, sort_dir (asc|desc), order (stable), cursor, limit (default and max 500), expand (comma list, max 4; resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by. nextCursor is always present: pass it back as cursor (with the same order), null on the last page. The default order is newest first, for display: a row rewritten after it was read comes back, and a row written mid-walk can be missed. To walk a table use order=stable (not with sort_column): an order no write moves (oldest first by creation), every row present for the whole walk exactly once, a row inserted mid-walk at most once.',
         parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
       post: {

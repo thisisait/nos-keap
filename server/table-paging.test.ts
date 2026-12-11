@@ -72,10 +72,13 @@ beforeAll(async () => {
   for (const door of ['agent', 'human', 'tail', 'stableAgent', 'stableHuman'] as const) {
     const t = await call(false, 'POST', '/api/tables', { title: `Walk ${door}`, schema, visibility: 'tier-users' });
     const table = (tables[door] = t.data.id as string);
-    // r0000 is the OLDEST; explicit updated_at so the order is known.
+    // r0000 is the OLDEST; explicit updated_at so the order is known. The
+    // stable tables share created_at across page edges, so the row_id tie-break bites.
+    const stable = door.startsWith('stable');
     db.getDb().transaction(() => {
       for (let i = 0; i < 501; i++) {
-        ins.run(table, `r${String(i).padStart(4, '0')}`, JSON.stringify({ note: `n${i}` }), 1000 + i, 1000 + i, 'alice');
+        const created = stable ? 1000 + Math.floor(i / 150) : 1000 + i;
+        ins.run(table, `r${String(i).padStart(4, '0')}`, JSON.stringify({ note: `n${i}` }), created, 1000 + i, 'alice');
       }
     })();
     tbl.refreshRowCount(table);

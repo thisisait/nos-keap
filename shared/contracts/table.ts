@@ -276,7 +276,8 @@ export const listRowsQuerySchema = z.object({
   sort: z.object({ column: z.string(), dir: z.enum(['asc', 'desc']) }).optional(),
   /**
    * Absent = newest first (the UI), a walk that is at least once. 'stable' =
-   * the walk for tools: oldest first by creation, a key no write moves, so a
+   * the walk for tools: an order no write moves (libsql: oldest first by
+   * creation, tie-broken by row id; rustfs: by row id), so a
    * row present for the whole walk is read exactly once and one inserted
    * mid-walk at most once. Not with `sort`; the cursor belongs to its order.
    */

@@ -807,7 +807,7 @@ function decodeCursor(s: string): ListCursor {
   if (ids && int(c.a) && Number.isFinite(c.k) && typeof c.i === 'string' && (c.t === 0 || c.t === 1)) {
     return { a: c.a as number, k: c.k as number, i: c.i, t: c.t, x: x as string[] };
   }
-  if (c && typeof c === 'object' && Number.isSafeInteger(c.c) && typeof c.r === 'string') {
+  if (c && typeof c === 'object' && Number.isFinite(c.c) && typeof c.r === 'string') {
     return { c: c.c as number, r: c.r };
   }
   return badCursor();
