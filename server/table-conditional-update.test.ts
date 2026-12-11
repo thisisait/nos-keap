@@ -23,11 +23,14 @@ let server: http.Server;
 let base: string;
 let dbm: typeof import('./db');
 
-const ALICE = { 'x-authentik-username': 'alice', 'x-authentik-groups': 'nos-users' };
+const USERS = {
+  alice: { 'x-authentik-username': 'alice', 'x-authentik-groups': 'nos-users' },
+  bob: { 'x-authentik-username': 'bob', 'x-authentik-groups': 'nos-users' },
+} as const;
 type Reply = { status: number; data: unknown; error?: string };
 
-async function call(who: 'alice' | 'agent', method: string, p: string, body?: unknown): Promise<Reply> {
-  const auth = who === 'agent' ? { authorization: 'Bearer rw-test-token', 'x-keap-agent': 'tester' } : ALICE;
+async function call(who: keyof typeof USERS | 'agent', method: string, p: string, body?: unknown): Promise<Reply> {
+  const auth = who === 'agent' ? { authorization: 'Bearer rw-test-token', 'x-keap-agent': 'tester' } : USERS[who];
   const res = await fetch(`${base}${p}`, {
     method,
     headers: { ...auth, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
@@ -138,6 +141,19 @@ describe('human door: POST /api/tables/:id/rows', () => {
     expect(stored(t, 'h3')!.data).toBe('{"status":"done"}');
     expect(ops(t, 'h3')).toEqual(['insert', 'update']);
   });
+});
+
+it('a row-only grantee gets 404, not 403, for mode update on an absent row', async () => {
+  const p = await call('alice', 'POST', `/api/tables/${t}/rows`, {
+    id: 'g1',
+    values: { status: 'open', __shared_with: [{ principal: 'user:bob', access: 'write' }] },
+  });
+  expect(p.status).toBe(200);
+  const own = await call('bob', 'POST', `/api/tables/${t}/rows`, { id: 'g1', mode: 'update', values: { status: 'x' } });
+  expect(own.status).toBe(200);
+  const r = await call('bob', 'POST', `/api/tables/${t}/rows`, { id: 'g-none', mode: 'update', values: { status: 'x' } });
+  expect(r.status).toBe(404);
+  expect(stored(t, 'g-none')).toBeUndefined();
 });
 
 describe('agent door: POST /agent/v1/tables/:slug/rows', () => {

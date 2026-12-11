@@ -749,6 +749,8 @@ export function registerApiRoutes(app: Express) {
         }
       } else if (!canWriteTableAs(t, c)) {
         // Creating rows needs table-level write; a per-row grant grants that row.
+        // A write that may not create (mode update / ifMatch) answers the absence.
+        if (cond.data.mode === 'update' || cond.data.ifMatch) return fail(res, 404, 'unknown row');
         return fail(res, 403, 'no write access to this table');
       }
       ok(
