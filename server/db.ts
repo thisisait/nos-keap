@@ -622,8 +622,8 @@ export function saveTaxonomyMetadata(metadata: { id: string; data: CuratedNoteDa
 }
 
 export function deleteTaxonomyMetadata(id: string): void {
+  deleteCorpusFts('note', id); // first: a failed row delete stays retryable
   getDb().prepare('DELETE FROM taxonomy_metadata WHERE id = ?').run(id);
-  deleteCorpusFts('note', id);
 }
 
 // ── Captured page metadata (owner-scoped; admins see all) ────────────────────
@@ -1066,8 +1066,8 @@ export function saveObject(
 }
 
 export function deleteObject(id: string): void {
+  deleteCorpusFts('object', id); // first: a failed row delete stays retryable
   getDb().prepare('DELETE FROM knowledge_objects WHERE id = ?').run(id);
-  deleteCorpusFts('object', id);
 }
 
 /** Distinct types in use — the "recent types" suggestions in the object form. */

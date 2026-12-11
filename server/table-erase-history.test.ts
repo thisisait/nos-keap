@@ -24,7 +24,6 @@ delete process.env.KEAP_RUSTFS_ENDPOINT; // the rustfs case must never reach a b
 let server: http.Server;
 let base: string;
 let dbm: typeof import('./db');
-let emb: typeof import('./embeddings');
 
 const ROOT = { 'x-authentik-username': 'root', 'x-authentik-groups': 'nos-admins' };
 const AGENT = { authorization: 'Bearer rw-test-token' };
@@ -79,7 +78,9 @@ beforeAll(async () => {
   const db = await import('./db');
   await db.initDb();
   dbm = db;
-  emb = await import('./embeddings');
+  // Boot as index.ts does: after it, the writers alone keep corpus_fts, so the
+  // FTS assertions below see the production path, not a test-time rebuild.
+  (await import('./search')).ensureCorpusFts();
   const { default: express } = await import('express');
   const { registerAgentRoutes } = await import('./agent');
   const { registerApiRoutes } = await import('./routes');
@@ -121,7 +122,6 @@ describe('a table that declares history.onDelete erase', () => {
         { kind: 'object', refId: objId, contentHash: 'x', vector: Array(768).fill(0.01) },
       ]);
     }
-    dbm.rebuildCorpusFts(emb.allSources());
     expect(ftsHits('oranzovocerna')).toBe(1);
 
     expect((await call(ROOT, 'DELETE', '/api/tables/news-mirror/rows/a1')).status).toBe(200);
