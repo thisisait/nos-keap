@@ -44,6 +44,8 @@ import {
   listDrivers,
   assertRowId,
   TableExistsError,
+  RowReferencedError,
+  SchemaRowsInvalidError,
 } from './tables';
 import {
   tierRank,
@@ -674,6 +676,7 @@ export function registerApiRoutes(app: Express) {
       }
       ok(res, { ...next, view });
     } catch (e) {
+      if (e instanceof SchemaRowsInvalidError) return fail(res, 409, e.message);
       fail(res, 400, e instanceof Error ? e.message : 'update failed');
     }
   });
@@ -685,6 +688,7 @@ export function registerApiRoutes(app: Express) {
       await storeFor(t.driver).dropTable(t.id);
       ok(res);
     } catch (e) {
+      if (e instanceof RowReferencedError) return fail(res, 409, e.message);
       fail(res, 400, e instanceof Error ? e.message : 'drop failed');
     }
   });

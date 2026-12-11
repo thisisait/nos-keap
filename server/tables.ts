@@ -245,6 +245,7 @@ export function updateTableSchema(
   const historyError = historyDriverError(t.driver, next.history);
   if (historyError) errors.push(historyError);
   if (errors.length) throw new Error(`schema reconcile refused: ${errors.join('; ')}`);
+  assertRowsStayValid(t, next);
 
   db.getDb()
     .prepare("UPDATE data_tables SET schema_json = ?, updated_at = strftime('%s','now') WHERE id = ?")
@@ -254,6 +255,40 @@ export function updateTableSchema(
   syncCard(updated, anchors, graph, view);
   syncRows(updated, graph);
   return updated;
+}
+
+/** A reconcile would leave stored rows failing validation, so every later
+ *  patch of them would fail too. Answered as 409; `rowIds` holds the first few. */
+export class SchemaRowsInvalidError extends Error {
+  constructor(readonly rowIds: string[], count: number, first: string) {
+    super(
+      `schema reconcile refused: ${count} stored rows would be invalid ` +
+        `(${rowIds.join(', ')}${count > rowIds.length ? ', …' : ''}); first: ${first}`,
+    );
+  }
+}
+
+const INVALID_ROW_IDS_SHOWN = 5;
+
+/** Only errors the NEW schema adds count: a row already invalid under the
+ *  current schema must not make every no-op re-seed 409. */
+// ponytail: O(rows) scan per reconcile; rustfs rows are not in table_rows, so it passes vacuously there.
+function assertRowsStayValid(t: Omit<TableInfo, 'capabilities'>, next: TableSchema): void {
+  const rows = db
+    .getDb()
+    .prepare('SELECT row_id, data FROM table_rows WHERE table_id = ? ORDER BY row_id')
+    .all(t.id) as Array<{ row_id: string; data: string }>;
+  const bad: string[] = [];
+  let first = '';
+  for (const r of rows) {
+    const values = JSON.parse(r.data) as Record<string, unknown>;
+    const before = new Set(validateRowValues(t.schema, values));
+    const added = validateRowValues(next, values).filter((e) => !before.has(e));
+    if (!added.length) continue;
+    if (!bad.length) first = added[0];
+    bad.push(r.row_id);
+  }
+  if (bad.length) throw new SchemaRowsInvalidError(bad.slice(0, INVALID_ROW_IDS_SHOWN), bad.length, first);
 }
 
 /** Persist a visibility change (owner/admin only — enforced at the route). */
@@ -649,6 +684,22 @@ function withErase(erase: boolean, fn: () => void): void {
   }
 }
 
+/** A delete or drop would orphan a row that restricts on it. Answered as 409.
+ *  Names ONE referrer: deleting is not a licence to enumerate. */
+export class RowReferencedError extends Error {
+  constructor(count: number, first: { fromTable: string; columnKey: string }) {
+    super(`row is referenced by ${count} row(s), first: ${first.fromTable}.${first.columnKey}`);
+  }
+}
+
+/** Keep the edges whose referring column restricts (the contract default). */
+function restricting<T extends { fromTable: string; columnKey: string }>(edges: T[]): T[] {
+  return edges.filter((r) => {
+    const col = getTable(r.fromTable)?.schema.columns.find((c) => c.key === r.columnKey);
+    return (col?.onDelete ?? 'restrict') === 'restrict';
+  });
+}
+
 /** A create named an id that is already taken. The route decides who may
  *  learn the id; the driver never puts it in the message. */
 export class TableExistsError extends Error {
@@ -995,6 +1046,17 @@ const libsqlStore: TableStore = {
 
   async dropTable(id) {
     const d = db.getDb();
+    // Same restrict law as deleteRows, for every row at once. Edges from the
+    // table itself (self-references) go with it and never block.
+    const blocking = restricting(
+      d
+        .prepare(
+          `SELECT from_table AS fromTable, column_key AS columnKey FROM table_row_refs
+           WHERE to_table = ? AND from_table <> ? ORDER BY from_table, from_row, column_key`,
+        )
+        .all(id, id) as Array<{ fromTable: string; columnKey: string }>,
+    );
+    if (blocking.length) throw new RowReferencedError(blocking.length, blocking[0]);
     const erase = getTable(id)?.schema.history?.onDelete === 'erase';
     withErase(erase, () =>
       d.transaction(() => {
@@ -1072,6 +1134,12 @@ const libsqlStore: TableStore = {
         ? { ...JSON.parse(existing.data), ...values }
         : { ...values };
       for (const k of Object.keys(merged)) if (merged[k] === null) delete merged[k];
+      // Trimmed ONCE, here, so the existence check, the mirror and the stored
+      // value agree — 'acme ' used to pass the check and mirror as 'acme '.
+      for (const [key] of rowRefColumns(t.schema)) {
+        const v = merged[key];
+        if (typeof v === 'string') merged[key] = v.trim();
+      }
       const errors = validateRowValues(t.schema, merged);
       if (errors.length) throw new Error(`invalid row: ${errors.join('; ')}`);
       // Shape first, then EXISTENCE. validateRowValues lives in the shared
@@ -1122,17 +1190,8 @@ const libsqlStore: TableStore = {
     // to delete this row is not thereby allowed to enumerate every table that
     // points at it.
     for (const rowId of rowIds) {
-      const blocking = referencesTo(id, rowId).filter((r) => {
-        const from = getTable(r.fromTable);
-        const col = from?.schema.columns.find((c) => c.key === r.columnKey);
-        return (col?.onDelete ?? 'restrict') === 'restrict';
-      });
-      if (blocking.length) {
-        throw new Error(
-          `row is referenced by ${blocking.length} row(s), first: ` +
-            `${blocking[0].fromTable}.${blocking[0].columnKey}`,
-        );
-      }
+      const blocking = restricting(referencesTo(id, rowId));
+      if (blocking.length) throw new RowReferencedError(blocking.length, blocking[0]);
     }
     // history.onDelete 'erase': the row's content leaves every place KEAP
     // keeps it, and one tombstone (who, when, no data) stays for the audit.

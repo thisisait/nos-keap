@@ -27,7 +27,7 @@ let tbl: typeof import('./tables');
 const OWNER = 'test-owner';
 
 async function call(who: 'agent' | 'root', method: string, p: string, body?: unknown) {
-  const auth =
+  const auth: Record<string, string> =
     who === 'agent'
       ? { authorization: 'Bearer rw-test-token', 'x-keap-agent': 'seeder' }
       : { 'x-authentik-username': 'root', 'x-authentik-groups': 'nos-admins' };
@@ -89,7 +89,7 @@ describe('probe D: a restricted table may not be dropped', () => {
   it('drops in order: the referrer first, then the target', async () => {
     expect((await call('root', 'DELETE', '/api/tables/inv2')).status).toBe(200);
     expect((await call('root', 'DELETE', '/api/tables/party2')).status).toBe(200);
-    expect(tbl.getTable('party2')).toBeUndefined();
+    expect(tbl.getTable('party2')).toBeFalsy();
   });
 
   it('a self-referencing table still drops', async () => {
