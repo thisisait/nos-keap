@@ -16,14 +16,23 @@
  *
  * Usage: node deploy/seed-fixtures.mjs   (env KEAP_SEED_URL, default :8080)
  */
+import { pathToFileURL } from 'node:url';
+
 const BASE = (process.env.KEAP_SEED_URL ?? 'http://127.0.0.1:8080').replace(/\/$/, '');
-const HEADERS = {
-  'content-type': 'application/json',
-  'x-authentik-uid': 'nos-fixtures',
-  'x-authentik-username': 'nos-fixtures',
-  'x-authentik-name': 'nOS Fixtures',
-  'x-authentik-groups': 'nos-admins',
-};
+
+// The proxy secret (when KEAP runs with KEAP_PROXY_SHARED_SECRET) is the
+// same contract as nOS keap_api.proxy_header(); it is never logged.
+export function seedHeaders(env = process.env) {
+  return {
+    'content-type': 'application/json',
+    'x-authentik-uid': 'nos-fixtures',
+    'x-authentik-username': 'nos-fixtures',
+    'x-authentik-name': 'nOS Fixtures',
+    'x-authentik-groups': 'nos-admins',
+    ...(env.KEAP_PROXY_SHARED_SECRET ? { 'x-keap-proxy-secret': env.KEAP_PROXY_SHARED_SECRET } : {}),
+  };
+}
+const HEADERS = seedHeaders();
 
 // Fixed ids → idempotency: a fixture is (re)created only when absent.
 const FIXTURES = [
@@ -138,7 +147,10 @@ async function main() {
   console.log(`seed-fixtures: done — ${created} created, ${skipped} already present`);
 }
 
-main().catch((e) => {
-  console.error('seed-fixtures: unexpected error:', e?.message ?? e);
-  process.exit(1);
-});
+// Run only when executed (`node deploy/seed-fixtures.mjs`), not when imported by a test.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e) => {
+    console.error('seed-fixtures: unexpected error:', e?.message ?? e);
+    process.exit(1);
+  });
+}
