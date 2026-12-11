@@ -109,7 +109,8 @@ async function rowsOf(t: TableInfo, agent: string, filter: RowFilter[], max = In
     out.push(...page.rows);
     cursor = page.nextCursor;
   } while (cursor && out.length < max);
-  return out.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  // A row rewritten mid-walk may come back once more (the walk never skips): keep the newest read.
+  return [...new Map(out.map((r) => [r.id, r])).values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 }
 
 const labelled = (r: TableRow, wanted: string[]) =>

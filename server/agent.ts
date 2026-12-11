@@ -2298,7 +2298,7 @@ const OPENAPI_SPEC = {
     '/agent/v1/tables/{slug}/rows': {
       get: {
         summary:
-          'List rows. Query: filter (JSON RowFilter[]), sort_column, sort_dir (asc|desc), cursor, limit (default and max 500), expand (comma list, max 4; resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by. nextCursor is always present: pass it back as cursor, null on the last page. The walk is stable: a row written mid-walk is never skipped (it may come back once more at the end).',
+          'List rows. Query: filter (JSON RowFilter[]), sort_column, sort_dir (asc|desc), cursor, limit (default and max 500), expand (comma list, max 4; resolves rowRef display values). Every row carries __id — the key the write and the sibling row routes are addressed by. nextCursor is always present: pass it back as cursor, null on the last page. The walk never skips a row written mid-walk; a row rewritten after it was read comes back once more at the end.',
         parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
       },
       post: {

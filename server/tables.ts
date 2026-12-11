@@ -789,9 +789,11 @@ export function filterClause(schema: TableSchema, filters: RowFilter[]): { sql: 
 /**
  * The libsql list cursor, opaque to callers (base64url JSON). `o` = OFFSET of a
  * sorted listing; otherwise the keyset of the last row read: `a` snapshot
- * second, `k`/`i` its (updated_at, row_id), `t` 1 once the walk is in the tail.
+ * second, `k`/`i` its (updated_at, row_id), `t` 1 once the walk is in the tail,
+ * `x` the ids stamped `a` already read (so the tail does not repeat them).
  */
-type KeysetCursor = { a: number; k: number; i: string; t: 0 | 1 };
+type KeysetCursor = { a: number; k: number; i: string; t: 0 | 1; x: string[] };
+const SEEN_CAP = 32; // keeps a cursor short enough for a URL
 type ListCursor = { o: number } | KeysetCursor;
 const encodeCursor = (c: ListCursor) => Buffer.from(JSON.stringify(c)).toString('base64url');
 const badCursor = (): never => {
@@ -806,8 +808,10 @@ function decodeCursor(s: string): ListCursor {
   }
   const int = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 0;
   if (c && typeof c === 'object' && int(c.o)) return { o: c.o as number };
-  if (c && typeof c === 'object' && int(c.a) && int(c.k) && typeof c.i === 'string' && (c.t === 0 || c.t === 1)) {
-    return { a: c.a as number, k: c.k as number, i: c.i, t: c.t };
+  const x = c && typeof c === 'object' ? c.x : undefined;
+  const ids = Array.isArray(x) && x.length <= SEEN_CAP && x.every((v) => typeof v === 'string');
+  if (ids && int(c.a) && Number.isFinite(c.k) && typeof c.i === 'string' && (c.t === 0 || c.t === 1)) {
+    return { a: c.a as number, k: c.k as number, i: c.i, t: c.t, x: x as string[] };
   }
   return badCursor();
 }
@@ -1165,36 +1169,39 @@ const libsqlStore: TableStore = {
     // Keyset walk, newest first, over rows last written at or before `a` (page
     // 1's second); then a tail, oldest first, of every row written since. A row
     // rewritten mid-walk leaves the unread part for the tail, so it is never
-    // skipped; one rewritten after it was read comes back again in the tail.
+    // skipped; one rewritten in a later second after it was read comes back in
+    // the tail. `x` keeps second `a`'s rows the snapshot part already gave.
     const now = Math.floor(Date.now() / 1000);
-    let st: KeysetCursor = cur ? ('a' in cur ? cur : badCursor()) : { a: now, k: now, i: '', t: 0 };
+    let st: KeysetCursor = cur ? ('a' in cur ? cur : badCursor()) : { a: now, k: now, i: '', t: 0, x: [] };
+    const U = 'IFNULL(updated_at, 0)';
     const step = (s: KeysetCursor) =>
       d
         .prepare(
           `SELECT * FROM table_rows WHERE table_id = ? ${sql}
-           AND (updated_at ${s.t ? '>' : '<'} ? OR (updated_at = ? AND row_id > ?))
-           ORDER BY updated_at ${s.t ? 'ASC' : 'DESC'}, row_id LIMIT ?`,
+           AND (${U} ${s.t ? '>' : '<'} ? OR (${U} = ? AND row_id > ?))
+           AND NOT (${U} = ? AND row_id IN (SELECT value FROM json_each(?)))
+           ORDER BY ${U} ${s.t ? 'ASC' : 'DESC'}, row_id LIMIT ?`,
         )
-        .all(id, ...params, s.k, s.k, s.i, q.limit + 1) as TableRowDbRow[];
+        .all(id, ...params, s.k, s.k, s.i, s.a, JSON.stringify(s.t ? s.x : []), q.limit + 1) as TableRowDbRow[];
     let rows = step(st);
-    let head = st.t ? 0 : rows.length; // rows[0..head) came from the snapshot part
+    const head = st.t ? 0 : rows.length; // rows[0..head) came from the snapshot part
+    let x = st.x;
+    if (!st.t) {
+      x = x.concat(rows.slice(0, q.limit).filter((r) => (r.updated_at ?? 0) === st.a).map((r) => r.row_id));
+    }
     if (!st.t && rows.length <= q.limit) {
-      // Same response: a row in both parts (written in second `a`) shows once.
-      st = { a: st.a, k: st.a, i: '', t: 1 };
-      const have = new Set(rows.map((r) => r.row_id));
-      rows = rows.concat(step(st).filter((r) => !have.has(r.row_id)));
-      head = have.size;
+      st = { a: st.a, k: st.a, i: '', t: 1, x };
+      rows = rows.concat(step(st));
     }
     const page = rows.slice(0, q.limit);
     const last = page[page.length - 1];
     const out = page.map(mapRow);
     expandRowRefs(t.schema, out, q.expand ?? []);
+    // ponytail: past SEEN_CAP rows written in second `a`, the rest may be read twice.
+    const next = { a: st.a, k: last?.updated_at ?? 0, i: last?.row_id ?? '', x: x.slice(0, SEEN_CAP) };
     return {
       rows: out,
-      nextCursor:
-        rows.length > q.limit
-          ? encodeCursor({ a: st.a, k: last.updated_at, i: last.row_id, t: page.length > head ? 1 : 0 })
-          : undefined,
+      nextCursor: rows.length > q.limit ? encodeCursor({ ...next, t: page.length > head ? 1 : 0 }) : undefined,
     };
   },
 

@@ -38,7 +38,7 @@ async function call(agent: boolean, method: string, p: string, body?: unknown) {
 
 // One table per door: a row written in the second a walk starts is read twice
 // (at least once, never skipped), so the doors must not share a write.
-const tables: Record<'agent' | 'human', string> = { agent: '', human: '' };
+const tables: Record<'agent' | 'human' | 'tail', string> = { agent: '', human: '', tail: '' };
 
 beforeAll(async () => {
   const db = await import('./db');
@@ -63,7 +63,7 @@ beforeAll(async () => {
     .prepare(
       'INSERT INTO table_rows (table_id, row_id, data, created_at, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)',
     );
-  for (const door of ['agent', 'human'] as const) {
+  for (const door of ['agent', 'human', 'tail'] as const) {
     const t = await call(false, 'POST', '/api/tables', { title: `Walk ${door}`, schema, visibility: 'tier-users' });
     const table = (tables[door] = t.data.id as string);
     // r0000 is the OLDEST; explicit updated_at so the order is known.
@@ -111,6 +111,29 @@ describe('a walk survives a write between two pages', () => {
       expect(p.data.nextCursor).toBeNull();
     });
   }
+
+  it('a tail longer than a page, and a row written in the second the walk starts, each read once', async () => {
+    const t = tables.tail;
+    const write = (rid: string) => call(false, 'POST', `/api/tables/${t}/rows`, { id: rid, values: { note: 'w' } });
+    expect((await write('r0300')).status).toBe(200); // stamped (almost surely) in page 1's second
+    const seen: string[] = [];
+    let p = await call(true, 'GET', `/agent/v1/tables/${t}/rows?limit=5`);
+    seen.push(...ids(p.data, true));
+    expect(seen[0]).toBe('r0300');
+    for (const rid of ['r0001', 'r0002', 'r0003', 'r0004', 'r0005', 'r0006', 'r0007']) {
+      expect((await write(rid)).status).toBe(200);
+    }
+    let pages = 1;
+    while (p.data.nextCursor) {
+      p = await call(true, 'GET', `/agent/v1/tables/${t}/rows?limit=5&cursor=${encodeURIComponent(String(p.data.nextCursor))}`);
+      expect(p.status).toBe(200);
+      seen.push(...ids(p.data, true));
+      if (++pages > 200) throw new Error('walk does not end');
+    }
+    expect(new Set(seen).size).toBe(501);
+    expect(seen).toHaveLength(501);
+    expect(seen.slice(-7).sort()).toEqual(['r0001', 'r0002', 'r0003', 'r0004', 'r0005', 'r0006', 'r0007']);
+  });
 
   it('a single-page table still answers nextCursor: null on both doors', async () => {
     const a = await call(true, 'GET', `/agent/v1/tables/${tables.agent}/rows?limit=500&filter=${encodeURIComponent('[{"column":"note","op":"eq","value":"n7"}]')}`);
