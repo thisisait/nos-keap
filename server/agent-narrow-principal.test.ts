@@ -214,9 +214,11 @@ describe('a narrow principal reaches only its grants', () => {
     const { embedText } = await import('./embeddings');
     const getObject = vi.mocked(db.getObject);
     const real = getObject.getMockImplementation()!;
-    vi.mocked(embedText).mockResolvedValueOnce([1]);
-    vi.mocked(db.vectorNeighborsOf).mockReturnValueOnce(
-      ['c2', 'c1'].map((r, i) => ({ refId: `table-tc:row-${r}`, distance: 0.1 * (i + 1) })) as never,
+    const embed = vi.mocked(embedText).getMockImplementation()!;
+    const ann = vi.mocked(db.vectorNeighborsOf).getMockImplementation()!;
+    vi.mocked(embedText).mockImplementation(async () => [1]);
+    vi.mocked(db.vectorNeighborsOf).mockImplementation(
+      () => ['c2', 'c1'].map((r, i) => ({ refId: `table-tc:row-${r}`, distance: 0.1 * (i + 1) })) as never,
     );
     getObject.mockImplementation((id) =>
       id === 'table-tc'
@@ -231,6 +233,8 @@ describe('a narrow principal reaches only its grants', () => {
       expect((r.data.results as Array<{ __id: string }>).map((x) => x.__id)).toEqual(['c1']);
     } finally {
       getObject.mockImplementation(real);
+      vi.mocked(embedText).mockImplementation(embed);
+      vi.mocked(db.vectorNeighborsOf).mockImplementation(ann);
     }
   });
 });

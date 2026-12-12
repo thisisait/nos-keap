@@ -255,6 +255,8 @@ export const rustfsStore: TableStore = {
     if (q.order === 'stable' && q.filter.length) throw new Error('order=stable with a filter is not supported on rustfs');
     if (q.order === 'stable' && reach) throw new Error('order=stable for a row-narrowed caller is not supported on rustfs');
     // A reach needs the scan leg too: the fast path's token names the last key.
+    // ponytail: so a row-narrowed caller (any tier reader) lists at most SCAN_CAP
+    // rows and cannot walk order=stable; a reach-aware key walk lifts both.
     if (!q.filter.length && !q.sort && !reach) {
       // Fast path: page straight off the object listing, by key — the row id,
       // which no write moves, so it already is order=stable.
