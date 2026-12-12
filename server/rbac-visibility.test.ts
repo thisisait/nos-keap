@@ -9,9 +9,11 @@ import {
   canReadRowAs,
   canWriteRowAs,
   principalsOf,
+  rowReachOf,
+  inRowReach,
   type ShareCaller,
 } from './rbac';
-import type { ShareEntry } from '../shared/contracts/visibility';
+import { VISIBILITY_GRADES, type RowSharing, type ShareEntry } from '../shared/contracts/visibility';
 
 /**
  * S2⁶ §4 — the object-graph visibility ladder. These assert the exact SQL IN()
@@ -147,5 +149,29 @@ describe('group grants — a caller matches through its Authentik groups', () =>
       'user:carol',
       'group:nos-managers',
     ]);
+  });
+});
+
+describe('rowReachOf — the store-side page filter is canReadRowAs, never wider', () => {
+  it('agrees with canReadRowAs for every table grade × row sharing × caller', () => {
+    const callers: ShareCaller[] = [[], ['nos-guests'], ['nos-users'], ['nos-managers']].map((groups) => ({
+      principal: 'user:bob',
+      id: 'bob',
+      isAdmin: false,
+      groups,
+    }));
+    const sharings: Array<RowSharing | undefined> = [
+      undefined,
+      { owner: 'user:bob' },
+      { sharedWith: [{ principal: 'group:nos-users', access: 'read' }] },
+      ...VISIBILITY_GRADES.map((visibility) => ({ visibility })),
+    ];
+    for (const visibility of VISIBILITY_GRADES)
+      for (const c of callers)
+        for (const sh of sharings) {
+          const t = { ownerId: 'alice', visibility };
+          const r = rowReachOf(t, c);
+          expect(r ? inRowReach(r, sh) : true, `${visibility} ${c.groups} ${JSON.stringify(sh)}`).toBe(canReadRowAs(t, sh, c));
+        }
   });
 });

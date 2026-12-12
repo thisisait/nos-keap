@@ -58,6 +58,7 @@ import {
   canReadRowAs,
   canWriteRowAs,
   canShareRowAs,
+  rowReachOf,
   type ShareCaller,
 } from './rbac';
 import { extractRowSharing, type Principal } from '../shared/contracts/visibility';
@@ -719,10 +720,9 @@ export function registerApiRoutes(app: Express) {
       // Per-row visibility: absence-safe — a row the caller cannot read is
       // simply not in the page (a row-only grantee sees exactly their rows).
       const c = callerOf(req);
-      // Row-only grantee: the store lists only rows naming the caller, so the
-      // cursor never crosses a hidden row (same rule as the agent door).
-      const only = canReadTableAs(t, c) ? undefined : principalsOf(c);
-      const page = await storeFor(t.driver).listRows(t.id, parsed.data, only);
+      // The store lists only rows the caller may read (row-only grantee, or a
+      // tier reader under a stricter row grade): no cursor crosses a hidden row.
+      const page = await storeFor(t.driver).listRows(t.id, parsed.data, rowReachOf(t, c));
       ok(res, { rows: page.rows.filter((r) => canReadRowAs(t, r.sharing, c)), nextCursor: page.nextCursor ?? null });
     } catch (e) {
       fail(res, 400, e instanceof Error ? e.message : 'query failed');

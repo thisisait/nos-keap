@@ -20,6 +20,7 @@
 import {
   principalSchema,
   tableVisibilitySchema,
+  VISIBILITY_GRADES,
   VISIBILITY_MIN_RANK,
   type Principal,
   type RowSharing,
@@ -145,6 +146,28 @@ export function canReadRowAs(t: TableLike, sharing: RowSharing | undefined, c: S
   if (sharing?.owner === c.principal) return true;
   if (grantFor(t.sharedWith, principalsOf(c)) || grantFor(sharing?.sharedWith, principalsOf(c))) return true;
   return visibilityGrantsRead(effectiveGrade(t.visibility, sharing?.visibility), tierRank(c.groups));
+}
+
+/** canReadRowAs as data a store can page by: rows whose sharing names one of
+ *  `names` (owner or grant) or whose own grade composes readable. undefined =
+ *  every row (admin, table owner, table grant). Never wider than canReadRowAs. */
+export interface RowReach {
+  names: Principal[];
+  grades: VisibilityGrade[];
+  /** rows with no grade of their own (the table grade stands) */
+  ungraded: boolean;
+}
+
+export function rowReachOf(t: TableLike, c: ShareCaller): RowReach | undefined {
+  if (c.isAdmin || t.ownerId === c.id || grantFor(t.sharedWith, principalsOf(c))) return undefined;
+  const reads = (g?: VisibilityGrade) => visibilityGrantsRead(effectiveGrade(t.visibility, g), tierRank(c.groups));
+  return { names: principalsOf(c), grades: VISIBILITY_GRADES.filter((g) => reads(g)), ungraded: reads() };
+}
+
+/** The same reach over a row in memory (the rustfs scan). */
+export function inRowReach(r: RowReach, sh: RowSharing | undefined): boolean {
+  const named = [sh?.owner, ...(sh?.sharedWith ?? []).map((x) => x.principal)].some((p) => p && r.names.includes(p));
+  return named || (sh?.visibility ? r.grades.includes(sh.visibility) : r.ungraded);
 }
 
 /** Row WRITE: admin, table owner, row owner, or a WRITE grant (table ∪ row). */

@@ -30,6 +30,7 @@ import {
   visibilityGrantsRead,
   readableVisibilities,
   principalsOf,
+  type RowReach,
   type TableVisibility,
 } from './rbac';
 
@@ -61,9 +62,9 @@ export interface TableStore {
   available(): boolean;
   createTable(ownerId: string, req: CreateTableRequest): Promise<TableInfo>;
   dropTable(id: string): Promise<void>;
-  /** `only`: rows whose sharing names one of these principals (owner or
-   *  grant), so a row-only grantee's page and cursor never cross a hidden row. */
-  listRows(id: string, q: ListRowsQuery, only?: Principal[]): Promise<{ rows: TableRow[]; nextCursor?: string }>;
+  /** `reach`: only rows the caller may read (rbac rowReachOf), so a page and
+   *  its cursor never cross a hidden row. */
+  listRows(id: string, q: ListRowsQuery, reach?: RowReach): Promise<{ rows: TableRow[]; nextCursor?: string }>;
   /** One row by primary key — the doors' existence/sharing check. A scan of
    *  the first page missed every row past it (review 2026-12-11). */
   getRow(id: string, rowId: string): Promise<TableRow | undefined>;
@@ -351,6 +352,15 @@ export function hasRowGrantFor(tableId: string, principals: Principal[]): boolea
 function sharingNames(principals: Principal[]): { sql: string; params: string[] } {
   if (!principals.length) return { sql: '0', params: [] };
   return { sql: `(${principals.map(() => 'sharing LIKE ?').join(' OR ')})`, params: principals.map((p) => `%"${p}"%`) };
+}
+
+/** rbac inRowReach as SQL: named, or the row's grade (none = table's) reads. */
+function reachClause(r: RowReach): { sql: string; params: string[] } {
+  const n = sharingNames(r.names);
+  const V = "json_extract(sharing, '$.visibility')";
+  const grades = r.grades.length ? [`${V} IN (${r.grades.map(() => '?').join(', ')})`] : [];
+  const sql = [n.sql, ...grades, ...(r.ungraded ? [`${V} IS NULL`] : [])].join(' OR ');
+  return { sql: `(${sql})`, params: [...n.params, ...r.grades] };
 }
 
 /**
@@ -1158,11 +1168,11 @@ const libsqlStore: TableStore = {
     );
   },
 
-  async listRows(id, q, only) {
+  async listRows(id, q, reach) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
     const f = filterClause(t.schema, q.filter);
-    const n = only ? sharingNames(only) : undefined;
+    const n = reach ? reachClause(reach) : undefined;
     const sql = n ? `${f.sql} AND ${n.sql}` : f.sql;
     const params = n ? [...f.params, ...n.params] : f.params;
     const keys = new Set(t.schema.columns.map((c) => c.key));

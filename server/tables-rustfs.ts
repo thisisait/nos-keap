@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import { AwsClient } from 'aws4fetch';
 import * as db from './db';
+import { inRowReach } from './rbac';
 import {
   type TableStore,
   assertRowCondition,
@@ -247,15 +248,14 @@ export const rustfsStore: TableStore = {
     db.deleteObject(`table-${id}`);
   },
 
-  async listRows(id, q, only) {
+  async listRows(id, q, reach) {
     const t = getTable(id);
     if (!t) throw new Error('unknown table');
-    // ponytail: hasRowGrantFor reads libsql only, so no row-only grantee reaches
-    // a rustfs table today; filter by sharing here if that changes.
-    if (only) throw new Error('a row-only listing is not supported on rustfs');
     // The scan leg pages by OFFSET, so it cannot keep order=stable's promise.
     if (q.order === 'stable' && q.filter.length) throw new Error('order=stable with a filter is not supported on rustfs');
-    if (!q.filter.length && !q.sort) {
+    if (q.order === 'stable' && reach) throw new Error('order=stable for a row-narrowed caller is not supported on rustfs');
+    // A reach needs the scan leg too: the fast path's token names the last key.
+    if (!q.filter.length && !q.sort && !reach) {
       // Fast path: page straight off the object listing, by key — the row id,
       // which no write moves, so it already is order=stable.
       const page = await listKeys(`tables/${id}/rows/`, q.limit, q.cursor || undefined);
@@ -263,7 +263,7 @@ export const rustfsStore: TableStore = {
     }
     // Filter/sort need the scan leg (bounded, documented).
     const all = await scanRows(id, SCAN_CAP);
-    let rows = all.filter((r) => q.filter.every((f) => matches(r.values, f)));
+    let rows = all.filter((r) => (!reach || inRowReach(reach, r.sharing)) && q.filter.every((f) => matches(r.values, f)));
     if (q.sort) {
       const { column, dir } = q.sort;
       rows = rows.sort((a, b) => {

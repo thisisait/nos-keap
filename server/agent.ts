@@ -59,7 +59,7 @@ import {
 } from './cortex-backend';
 import { listRoots } from './fs-roots';
 import { TOKEN_RO, TOKEN_RW, agentPrincipals, bearerOf, principalOf, tokenEquals, type PrincipalReach } from './tokens';
-import { canReadRowAs, canReadTableAs, canShareRowAs, canWriteRowAs, canWriteTableAs, type ShareCaller } from './rbac';
+import { canReadRowAs, canReadTableAs, canShareRowAs, canWriteRowAs, canWriteTableAs, rowReachOf, type ShareCaller } from './rbac';
 import { candidatePairs, anchoredCandidates, DEFAULT_MAX_DISTANCE, type CandidatePair } from './relations';
 
 const ok = (res: Response, data?: unknown) => res.json({ success: true, data });
@@ -1130,10 +1130,9 @@ export function registerAgentRoutes(app: Express) {
       });
       if (!q.success) return fail(res, 400, q.error.issues[0]?.message ?? 'invalid query');
       const c = narrowOf(req);
-      // Without table read the store lists only rows naming the caller: a page
-      // or cursor over hidden rows names their ids and counts filter matches.
-      const only = c && !canReadTableAs(masked(t), c) ? [c.principal] : undefined;
-      const page = await storeFor(t.driver).listRows(t.id, q.data, only);
+      // The store lists only rows the caller may read: a page or cursor over
+      // hidden rows names their ids and counts filter matches.
+      const page = await storeFor(t.driver).listRows(t.id, q.data, c ? rowReachOf(masked(t), c) : undefined);
       const rows = c ? page.rows.filter((r) => canReadRowAs(masked(t), r.sharing, c)) : page.rows;
       const { nextCursor } = page;
       // FLAT values — the seeder reads a top-level `slug` off each row — plus the
