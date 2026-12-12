@@ -764,7 +764,15 @@ export function registerApiRoutes(app: Express) {
           rid,
           values,
           req.user.id,
-          { stamp: c.principal, patch },
+          {
+            stamp: c.principal,
+            patch,
+            // a new rowRef to a row the caller cannot read answers as missing
+            reads: (tid, sh) => {
+              const rt = getTable(tid);
+              return !!rt && canReadRowAs(rt, sh, c);
+            },
+          },
           cond.data,
         ),
       );

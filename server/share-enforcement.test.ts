@@ -301,6 +301,29 @@ describe('row-level narrowing, grants and the __ meta keys (human door)', () => 
     const all = await call('carol', 'GET', `/api/tables/${pid}/rows?order=stable`);
     expect(rows(all.data).map((x) => x.id)).toEqual(['g1', 'h2']);
   });
+
+  it('a rowRef into a row it cannot read answers like a missing one', async () => {
+    const target = rec((await call('alice', 'POST', '/api/tables', { title: 'Target', schema: COLS, visibility: 'tier-users' })).data).id as string;
+    await call('alice', 'POST', `/api/tables/${target}/rows`, { id: 't1', values: { note: 'open' } });
+    await call('alice', 'POST', `/api/tables/${target}/rows`, { id: 'tp', values: { note: 'mine', __visibility: 'private' } });
+    const peer = { key: 'peer', label: 'Peer', kind: 'rowRef', role: 'dimension', required: false, refTable: target, refDisplay: 'note' };
+    const created = await call('bob', 'POST', '/api/tables', { title: 'Refs', schema: { columns: [...COLS.columns, peer] }, visibility: 'tier-users' });
+    expect(created.status).toBe(200);
+    const refs = rec(created.data).id as string;
+    for (const id of ['tp', 'nope']) {
+      const res = await fetch(`${base}/api/tables/${refs}/rows`, {
+        method: 'POST',
+        headers: { ...USERS.bob, 'content-type': 'application/json' },
+        body: JSON.stringify({ values: { note: 'probe', peer: id } }),
+      });
+      expect(res.status, id).toBe(400);
+      expect(((await res.json()) as { error?: string }).error, id).toBe(`column 'peer' references ${target}.${id}, which does not exist`);
+    }
+    expect((await call('bob', 'POST', `/api/tables/${refs}/rows`, { values: { peer: 't1' } })).status).toBe(200);
+    // root (admin) stored tp on r1: bob re-sending the value it holds is no probe
+    expect((await call('root', 'POST', `/api/tables/${refs}/rows`, { id: 'r1', values: { peer: 'tp' } })).status).toBe(200);
+    expect((await call('bob', 'POST', `/api/tables/${refs}/rows`, { id: 'r1', values: { note: 'again', peer: 'tp' } })).status).toBe(200);
+  });
 });
 
 describe('declaration PATCH keeps the CORPUS in sync (card + projected rows)', () => {
