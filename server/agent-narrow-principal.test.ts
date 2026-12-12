@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +20,17 @@ process.env.KEAP_AGENT_TOKEN_RW = 'shared-rw';
 process.env.KEAP_AGENT_TOKEN_RO = 'shared-ro';
 const sha = (s: string) => crypto.createHash('sha256').update(s).digest('hex');
 process.env.KEAP_AGENT_PRINCIPALS = [`x:rw:narrow:${sha('narrow-x')}`, `est:rw:estate:${sha('estate-e')}`].join(',');
+
+// Pass-through spies: the unit env has no vector layer, so the search test
+// stands in the ANN read and the embedder for one call.
+vi.mock('./db', async (importOriginal) => {
+  const m = await importOriginal<typeof import('./db')>();
+  return { ...m, getObject: vi.fn(m.getObject), vectorNeighborsOf: vi.fn(m.vectorNeighborsOf) };
+});
+vi.mock('./embeddings', async (importOriginal) => {
+  const m = await importOriginal<typeof import('./embeddings')>();
+  return { ...m, embedText: vi.fn(m.embedText) };
+});
 
 let server: http.Server;
 let base: string;
@@ -196,6 +207,31 @@ describe('a narrow principal reaches only its grants', () => {
     }
     // a1 already points at b1: re-sending the value it holds is no probe
     expect((await call('narrow-x', 'POST', '/agent/v1/tables/ta/rows', { __id: 'a1', note: 'again', peer: 'b1' })).status).toBe(200);
+  });
+
+  it('search cuts to limit after the readability filter: hidden near-matches cost no slot', async () => {
+    const db = await import('./db');
+    const { embedText } = await import('./embeddings');
+    const getObject = vi.mocked(db.getObject);
+    const real = getObject.getMockImplementation()!;
+    vi.mocked(embedText).mockResolvedValueOnce([1]);
+    vi.mocked(db.vectorNeighborsOf).mockReturnValueOnce(
+      ['c2', 'c1'].map((r, i) => ({ refId: `table-tc:row-${r}`, distance: 0.1 * (i + 1) })) as never,
+    );
+    getObject.mockImplementation((id) =>
+      id === 'table-tc'
+        ? ({ frontmatter: { graph: { mode: 'rows' } } } as never)
+        : id.startsWith('table-tc:row-')
+          ? ({ title: id, frontmatter: { row: id.slice('table-tc:row-'.length) } } as never)
+          : real(id),
+    );
+    try {
+      const r = await call('narrow-x', 'GET', '/agent/v1/tables/tc/search?q=x&limit=1');
+      expect(r.status).toBe(200);
+      expect((r.data.results as Array<{ __id: string }>).map((x) => x.__id)).toEqual(['c1']);
+    } finally {
+      getObject.mockImplementation(real);
+    }
   });
 });
 

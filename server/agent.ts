@@ -1266,7 +1266,6 @@ export function registerAgentRoutes(app: Express) {
     const results = db
       .vectorNeighborsOf(JSON.stringify(vec), 'related', ['object'], limit * 4, undefined, EMBED_MODEL)
       .filter((n) => n.refId.startsWith(prefix) && n.distance <= DEFAULT_MAX_DISTANCE)
-      .slice(0, limit)
       .map((n) => {
         const o = db.getObject(n.refId);
         const rowId = o?.frontmatter?.row;
@@ -1277,16 +1276,20 @@ export function registerAgentRoutes(app: Express) {
       })
       .filter((r): r is NonNullable<typeof r> => r !== null);
     // A row-only grantee gets only the rows it may read; a table grant reads all.
+    // Filter, then cut: a hidden near-match must not take a slot (a count oracle).
+    // ponytail: the limit*4 window is corpus-wide, so many hidden near-matches
+    // can still starve the page; widen k for a row-only caller if that bites.
     const c = narrowOf(req);
     if (c && !canReadTableAs(masked(t), c)) {
       const readable = [];
       for (const r of results) {
+        if (readable.length === limit) break;
         const row = await storeFor(t.driver).getRow(t.id, r.__id);
         if (row && canReadRowAs(masked(t), row.sharing, c)) readable.push(r);
       }
       return ok(res, { query: q, projected: true, threshold: DEFAULT_MAX_DISTANCE, results: readable });
     }
-    ok(res, { query: q, projected: true, threshold: DEFAULT_MAX_DISTANCE, results });
+    ok(res, { query: q, projected: true, threshold: DEFAULT_MAX_DISTANCE, results: results.slice(0, limit) });
   });
 
   // Cooperative row lease: claim before editing so two agents do not both write
